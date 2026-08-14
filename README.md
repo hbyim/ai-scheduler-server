@@ -32,12 +32,19 @@ create table events (
   location  text,
   note      text,
   priority  text default 'mid',
+  completed boolean default false,
   created_at timestamptz default now()
 );
 
 -- 누구나 읽기/쓰기 가능하도록 허용 (개인 용도)
 alter table events enable row level security;
 create policy "allow all" on events for all using (true) with check (true);
+```
+
+이미 테이블이 있다면 완료 여부 컬럼만 추가합니다.
+
+```sql
+alter table events add column if not exists completed boolean default false;
 ```
 
 ### 1-3. API 키 확인

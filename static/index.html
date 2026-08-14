@@ -200,6 +200,29 @@
   .alarm-queue-badge { position: fixed; bottom: 24px; right: 24px; background: #e03131; color: white; border-radius: 50%; width: 32px; height: 32px; display: flex; align-items: center; justify-content: center; font-size: 13px; font-weight: 600; cursor: pointer; box-shadow: 0 4px 12px rgba(224,49,49,0.4); z-index: 400; animation: pulse 1.5s ease infinite; display: none; }
   @keyframes pulse { 0%,100% { transform: scale(1); } 50% { transform: scale(1.15); } }
 
+  .day-allday { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 8px 10px; border-bottom: 1px solid var(--border); background: #f8f9ff; }
+  .day-allday-label { font-size: 11px; font-weight: 600; color: var(--accent); margin-right: 2px; }
+  .allday-event { font-size: 12px; padding: 4px 8px; border-radius: 6px; cursor: pointer; display: flex; align-items: center; gap: 5px; overflow: hidden; }
+  .allday-event.priority-high { background: var(--high-bg); color: var(--high); border-left: 3px solid var(--high); }
+  .allday-event.priority-mid { background: var(--mid-bg); color: #b76400; border-left: 3px solid var(--mid); }
+  .allday-event.priority-low { background: var(--low-bg); color: var(--low); border-left: 3px solid var(--low); }
+  .allday-event.gcal { background: #e6f4ea !important; color: #34a853 !important; border-left-color: #34a853 !important; }
+  .allday-event.icloud { background: #edf2f8 !important; color: #5b6f8f !important; border-left-color: #5b6f8f !important; }
+  .week-allday-label { height: auto !important; min-height: 38px; align-items: center !important; font-size: 10px; color: var(--accent); font-weight: 600; }
+  .week-allday-cell { height: auto !important; min-height: 38px; display: flex; flex-direction: column; gap: 3px; padding: 3px; }
+  .event-check { display: inline-flex; align-items: center; flex-shrink: 0; cursor: pointer; }
+  .event-check input { width: 14px; height: 14px; margin: 0; accent-color: var(--accent); cursor: pointer; }
+  .event-block, .week-event, .month-event { display: flex; align-items: center; gap: 4px; }
+  .event-block.completed, .week-event.completed, .month-event.completed, .allday-event.completed {
+    opacity: 0.55;
+    text-decoration: line-through;
+  }
+  .complete-toggle { display: flex; align-items: center; gap: 8px; padding: 10px 12px; background: var(--bg); border: 1px solid var(--border); border-radius: 8px; cursor: pointer; font-size: 13px; font-weight: 500; }
+  .complete-toggle input { width: 16px; height: 16px; accent-color: var(--accent); }
+  .allday-toggle { display: flex; align-items: center; gap: 8px; font-size: 13px; cursor: pointer; min-height: 36px; }
+  .allday-toggle input { width: 15px; height: 15px; accent-color: var(--accent); }
+  .time-fields-disabled { opacity: 0.45; pointer-events: none; }
+
 </style>
 </head>
 <body>
@@ -338,8 +361,8 @@
     <div class="modal-body">
       <div class="nl-input-wrap">
         <div class="nl-label">✨ AI 자동 파싱</div>
-        <textarea class="nl-input" id="nlInput" rows="2" placeholder="예: 내일 오후 3시에 팀 회의 1시간"></textarea>
-        <div class="nl-hint">💡 자연어로 입력하면 AI가 자동으로 분석합니다</div>
+        <textarea class="nl-input" id="nlInput" rows="2" placeholder="예: 내일 오후 3시에 팀 회의 1시간 / 모레 종일 휴가"></textarea>
+        <div class="nl-hint">💡 자연어로 입력하면 AI가 자동으로 분석합니다. 시간을 비우거나 '종일'을 쓰면 종일 일정이 됩니다.</div>
         <button class="btn btn-sm" style="margin-top:8px;background:var(--accent);color:white;border:none;border-radius:6px;padding:5px 12px;cursor:pointer;" onclick="parseNL()">✨ 파싱하기</button>
         <div class="nl-parse-result" id="nlParseResult"></div>
       </div>
@@ -354,19 +377,26 @@
           <input type="date" class="form-input" id="eventDate">
         </div>
         <div class="form-group">
-          <label class="form-label">시작 시간</label>
-          <input type="time" class="form-input" id="eventTime">
+          <label class="form-label">&nbsp;</label>
+          <label class="allday-toggle">
+            <input type="checkbox" id="eventAllDay" onchange="toggleAllDayFields()">
+            종일 일정
+          </label>
         </div>
       </div>
-      <div class="form-row">
+      <div class="form-row" id="eventTimeRow">
+        <div class="form-group">
+          <label class="form-label">시작 시간</label>
+          <input type="time" class="form-input" id="eventTime" oninput="onTimedInput()">
+        </div>
         <div class="form-group">
           <label class="form-label">종료 시간</label>
-          <input type="time" class="form-input" id="eventEndTime">
+          <input type="time" class="form-input" id="eventEndTime" oninput="onTimedInput()">
         </div>
-        <div class="form-group">
-          <label class="form-label">장소</label>
-          <input type="text" class="form-input" id="eventLocation" placeholder="선택사항">
-        </div>
+      </div>
+      <div class="form-group">
+        <label class="form-label">장소</label>
+        <input type="text" class="form-input" id="eventLocation" placeholder="선택사항">
       </div>
       <div class="form-group">
         <label class="form-label">🤖 우선순위 <span style="color:var(--accent);font-size:11px;">(AI 자동 분류)</span></label>
@@ -494,6 +524,22 @@ async function throwICloudRequestError(response, fallbackMessage) {
 let _sbUrl = 'https://hgnltcwzufcvzxwqgsfy.supabase.co';
 let _sbKey = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Imhnbmx0Y3d6dWZjdnp4d3Fnc2Z5Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3Nzk3NjM4MTksImV4cCI6MjA5NTMzOTgxOX0.E-ZvXk2y19vaCxZkJmuH4bJ7diA1C7OYMQgpOIZqkOI';
 
+const COMPLETED_LS_KEY = 'completedEventIds';
+let completedIds = new Set();
+let supabaseHasCompleted = false;
+
+function loadCompletedLocal() {
+  try { completedIds = new Set(JSON.parse(localStorage.getItem(COMPLETED_LS_KEY) || '[]')); }
+  catch { completedIds = new Set(); }
+}
+function saveCompletedLocal() {
+  localStorage.setItem(COMPLETED_LS_KEY, JSON.stringify([...completedIds]));
+}
+function isCompleted(e) {
+  if (!e) return false;
+  return completedIds.has(e.id) || !!e.completed;
+}
+
 function allEvents() { return [...events, ...gcalEvents, ...icloudEvents]; }
 function sourceInfo(e) {
   if (e.source === 'gcal') return { cls: ' gcal', badge: '<span class="src-badge gc">GC</span>' };
@@ -560,12 +606,13 @@ function _toFront(e) {
     location: e.location,
     note:     e.note,
     priority: ['high', 'mid', 'low'].includes(e.priority) ? e.priority : 'mid',
+    completed: !!e.completed,
   };
 }
 
 // 앱 형식 → DB 스키마
 function _toDb(e) {
-  return {
+  const row = {
     id:       e.id,
     title:    e.title,
     date:     e.date,
@@ -575,6 +622,8 @@ function _toDb(e) {
     note:     e.note,
     priority: e.priority || 'mid',
   };
+  if (supabaseHasCompleted) row.completed = !!e.completed;
+  return row;
 }
 
 // ── Supabase 설정 UI ──────────────────────────────────────────────────────────
@@ -648,6 +697,7 @@ async function initSupabase() {
 
 async function loadEvents() {
   setSaveStatus('saving', '연결 중...');
+  loadCompletedLocal();
   try {
     const ready = await initSupabase();
     if (!ready) {
@@ -658,6 +708,12 @@ async function loadEvents() {
       return;
     }
 
+    const probe = await fetch(
+      `${_sbUrl}/rest/v1/events?select=completed&limit=1`,
+      { headers: _sbHeaders() }
+    );
+    supabaseHasCompleted = probe.ok;
+
     const res = await fetch(
       `${_sbUrl}/rest/v1/events?order=date.asc,time.asc`,
       { headers: _sbHeaders() }
@@ -665,6 +721,8 @@ async function loadEvents() {
     if (!res.ok) throw new Error(`Supabase ${res.status}: ${await res.text()}`);
     const rows = await res.json();
     events = rows.map(_toFront);
+    events.forEach(e => { if (e.completed) completedIds.add(e.id); });
+    saveCompletedLocal();
 
     setSaveStatus('ok', `${events.length}개 일정`);
     renderAll();
@@ -805,6 +863,8 @@ function nlParse(text) {
   else if (am) { let h=parseInt(am[1]); if(h===12)h=0; timeStr=fmtTime(h,parseInt(am[2]||0)); title=title.replace(am[0],'').trim(); }
   else if (h24) { const h=parseInt(h24[1]); if(h<=23){timeStr=fmtTime(h,parseInt(h24[2]||0)); title=title.replace(h24[0],'').trim();} }
 
+  if (/종일/.test(title)) { timeStr = null; endTimeStr = null; title = title.replace(/종일/g, '').trim(); }
+
   const dur=text.match(/(\d+)시간(?:\s*(\d+)분)?/);
   const min=text.match(/(\d+)분/);
   if (dur && timeStr) {
@@ -833,13 +893,69 @@ function parseNL() {
     if (result.date) document.getElementById('eventDate').value = result.date;
     if (result.time) document.getElementById('eventTime').value = result.time;
     if (result.endTime) document.getElementById('eventEndTime').value = result.endTime;
+    setAllDay(!result.time);
     const p = classifyPriority(result.title);
     selectPriority(p);
     const pLabel = {high:'높음',mid:'중간',low:'낮음'};
     resDiv.style.display='block';
-    resDiv.innerHTML=`✅ <strong>${escapeHtml(result.title)}</strong> · ${escapeHtml(result.date||'')} ${escapeHtml(result.time||'')} · ${pLabel[p]}`;
+    resDiv.innerHTML=`✅ <strong>${escapeHtml(result.title)}</strong> · ${escapeHtml(result.date||'')} ${escapeHtml(result.time||'종일')} · ${pLabel[p]}`;
   } else {
     resDiv.style.display='block'; resDiv.textContent='❌ 파싱 실패. 직접 입력해주세요.';
+  }
+}
+
+function eventCheckHtml(e) {
+  return `<label class="event-check" onclick="event.stopPropagation()"><input type="checkbox" ${isCompleted(e)?'checked':''} onchange="toggleCompleted('${escapeInlineJs(e.id)}', this.checked)"></label>`;
+}
+function eventClass(e, base) {
+  const si = sourceInfo(e);
+  return `${base} priority-${e.priority}${si.cls}${isCompleted(e)?' completed':''}`;
+}
+async function toggleCompleted(id, checked) {
+  if (checked) completedIds.add(id);
+  else completedIds.delete(id);
+  saveCompletedLocal();
+  [events, gcalEvents, icloudEvents].forEach(list => {
+    const item = list.find(e => e.id === id);
+    if (item) item.completed = checked;
+  });
+  renderAll();
+  const detail = document.getElementById('detailModal');
+  if (detail && detail.style.display === 'flex' && currentEventId === id) showDetail(id);
+  const local = events.find(e => e.id === id);
+  if (local && supabaseHasCompleted && _sbUrl && _sbKey) {
+    try {
+      await fetch(`${_sbUrl}/rest/v1/events?id=eq.${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        headers: _sbHeaders(),
+        body: JSON.stringify({ completed: checked }),
+      });
+    } catch (err) {
+      console.warn('완료 상태 저장 실패', err);
+    }
+  }
+  showToast(checked ? '✅ 일정을 완료했습니다' : '↩️ 완료를 해제했습니다');
+}
+
+function toggleAllDayFields() {
+  const allDay = document.getElementById('eventAllDay').checked;
+  const timeRow = document.getElementById('eventTimeRow');
+  if (allDay) {
+    document.getElementById('eventTime').value = '';
+    document.getElementById('eventEndTime').value = '';
+    timeRow.classList.add('time-fields-disabled');
+  } else {
+    timeRow.classList.remove('time-fields-disabled');
+  }
+}
+function setAllDay(on) {
+  document.getElementById('eventAllDay').checked = !!on;
+  toggleAllDayFields();
+}
+function onTimedInput() {
+  if (document.getElementById('eventTime').value || document.getElementById('eventEndTime').value) {
+    document.getElementById('eventAllDay').checked = false;
+    document.getElementById('eventTimeRow').classList.remove('time-fields-disabled');
   }
 }
 
@@ -849,7 +965,10 @@ function generateSummary(dateStr) {
   const label = isToday?'오늘':dateStr;
   if (!evts.length) return `${label}은 일정이 없어요. ➕ 새 일정을 추가해 보세요!`;
   const hi=evts.filter(e=>e.priority==='high'), mi=evts.filter(e=>e.priority==='mid'), lo=evts.filter(e=>e.priority==='low');
-  let s=`${label} 총 <strong>${evts.length}개</strong> 일정<br>`;
+  const done=evts.filter(e=>isCompleted(e)).length;
+  let s=`${label} 총 <strong>${evts.length}개</strong> 일정`;
+  if(done) s+=` · ✅ 완료 ${done}개`;
+  s+='<br>';
   if(hi.length) s+=`🔴 긴급 ${hi.length}개: ${hi.map(e=>escapeHtml(e.title)).join(', ')}<br>`;
   if(mi.length) s+=`🟡 중간 ${mi.length}개<br>`;
   if(lo.length) s+=`🟢 여유 ${lo.length}개`;
@@ -937,15 +1056,23 @@ function renderCalendar(){
 
 function renderDayView(container){
   const ds=fmtDate(currentDate), evts=allEvents().filter(e=>e.date===ds);
-  let html='<div class="day-view"><div class="day-grid"><div class="day-time-col">';
+  const allDay=evts.filter(e=>!e.time), timed=evts.filter(e=>e.time);
+  let html='<div class="day-view">';
+  html+=`<div class="day-allday"><span class="day-allday-label">종일</span>`;
+  if(!allDay.length) html+=`<span style="font-size:12px;color:var(--text-muted);cursor:pointer;" onclick="openAddModalWithDate('${ds}')">+ 종일 일정 추가</span>`;
+  allDay.forEach(e=>{
+    const si=sourceInfo(e);
+    html+=`<div class="${eventClass(e,'allday-event')}" onclick="showDetail('${escapeInlineJs(e.id)}');event.stopPropagation();">${eventCheckHtml(e)}<span>${escapeHtml(e.title)}${si.badge}</span></div>`;
+  });
+  html+='</div><div class="day-grid"><div class="day-time-col">';
   for(let h=0;h<24;h++) html+=`<div class="day-time-slot">${h===0?'':(h<12?h+'am':h===12?'12pm':(h-12)+'pm')}</div>`;
   html+='</div><div class="day-events-col" style="position:relative;">';
   for(let h=0;h<24;h++) html+=`<div class="day-hour-row" onclick="openAddModalWithDate('${ds}','${fmtTime(h,0)}')"></div>`;
-  evts.filter(e=>e.time).forEach(e=>{
+  timed.forEach(e=>{
     const s=parseTime(e.time),en=e.endTime?parseTime(e.endTime):s+60;
     const top=(s/60)*60, height=Math.max(((en-s)/60)*60,22);
     const si=sourceInfo(e);
-    html+=`<div class="event-block priority-${e.priority}${si.cls}" style="top:${top}px;height:${height}px;" onclick="showDetail('${escapeInlineJs(e.id)}');event.stopPropagation();">${escapeHtml(e.time)} ${escapeHtml(e.title)}${si.badge}</div>`;
+    html+=`<div class="${eventClass(e,'event-block')}" style="top:${top}px;height:${height}px;" onclick="showDetail('${escapeInlineJs(e.id)}');event.stopPropagation();">${eventCheckHtml(e)}<span>${escapeHtml(e.time)} ${escapeHtml(e.title)}${si.badge}</span></div>`;
   });
   html+='</div></div></div>';
   container.innerHTML=html;
@@ -956,13 +1083,24 @@ function renderWeekView(container){
   let html='<div class="week-grid"><div class="week-header-cell" style="border-right:1px solid var(--border);position:sticky;top:0;background:white;z-index:3;"></div>';
   for(let i=0;i<7;i++){const d=new Date(ws);d.setDate(d.getDate()+i);const isT=fmtDate(d)===ts;
     html+=`<div class="week-header-cell${isT?' is-today':''}"><div class="dow">${DAYS_KO[d.getDay()]}</div><div class="date-num">${d.getDate()}</div></div>`;}
+  html+=`<div class="week-time-cell week-allday-label">종일</div>`;
+  for(let i=0;i<7;i++){
+    const d=new Date(ws);d.setDate(d.getDate()+i);const ds=fmtDate(d);
+    const allDay=allEvents().filter(e=>e.date===ds&&!e.time);
+    html+=`<div class="week-day-cell week-allday-cell" onclick="openAddModalWithDate('${ds}')">`;
+    allDay.forEach(e=>{
+      const si=sourceInfo(e);
+      html+=`<div class="${eventClass(e,'allday-event')}" onclick="showDetail('${escapeInlineJs(e.id)}');event.stopPropagation();" title="${escapeHtml(e.title)}">${eventCheckHtml(e)}<span>${escapeHtml(e.title)}${si.badge}</span></div>`;
+    });
+    html+='</div>';
+  }
   for(let h=6;h<22;h++){
     html+=`<div class="week-time-cell">${h<12?h+'am':h===12?'12pm':(h-12)+'pm'}</div>`;
     for(let i=0;i<7;i++){
       const d=new Date(ws);d.setDate(d.getDate()+i);const ds=fmtDate(d),ts2=fmtTime(h,0);
       const slotEvts=allEvents().filter(e=>e.date===ds&&e.time&&parseTime(e.time)>=h*60&&parseTime(e.time)<(h+1)*60);
       html+=`<div class="week-day-cell" onclick="openAddModalWithDate('${ds}','${ts2}')">`;
-      slotEvts.forEach(e=>{const si=sourceInfo(e);html+=`<div class="week-event priority-${e.priority}${si.cls}" onclick="showDetail('${escapeInlineJs(e.id)}');event.stopPropagation();" title="${escapeHtml(e.title)}">${escapeHtml(e.title)}${si.badge}</div>`;});
+      slotEvts.forEach(e=>{const si=sourceInfo(e);html+=`<div class="${eventClass(e,'week-event')}" onclick="showDetail('${escapeInlineJs(e.id)}');event.stopPropagation();" title="${escapeHtml(e.title)}">${eventCheckHtml(e)}<span>${escapeHtml(e.title)}${si.badge}</span></div>`;});
       html+='</div>';
     }
   }
@@ -979,7 +1117,7 @@ function renderMonthView(container){
     const ds=fmtDate(new Date(y,m,d)),isT=ds===ts;
     const evts=allEvents().filter(e=>e.date===ds).sort((a,b)=>({high:0,mid:1,low:2}[a.priority]-{high:0,mid:1,low:2}[b.priority]));
     html+=`<div class="month-day${isT?' is-today':''}" onclick="openAddModalWithDate('${ds}')"><div class="day-num">${d}</div>`;
-    evts.slice(0,3).forEach(e=>{const si=sourceInfo(e);html+=`<div class="month-event priority-${e.priority}${si.cls}" onclick="showDetail('${escapeInlineJs(e.id)}');event.stopPropagation();" title="${escapeHtml(e.title)}">${e.time?escapeHtml(e.time)+' ':''}${escapeHtml(e.title)}${si.badge}</div>`;});
+    evts.slice(0,3).forEach(e=>{const si=sourceInfo(e);html+=`<div class="${eventClass(e,'month-event')}" onclick="showDetail('${escapeInlineJs(e.id)}');event.stopPropagation();" title="${escapeHtml(e.title)}">${eventCheckHtml(e)}<span>${e.time?escapeHtml(e.time)+' ':'종일 '}${escapeHtml(e.title)}${si.badge}</span></div>`;});
     if(evts.length>3) html+=`<div class="more-events">+${evts.length-3}개</div>`;
     html+='</div>';
   }
@@ -1000,6 +1138,7 @@ function openAddModal(){
   document.getElementById('eventNote').value='';
   document.getElementById('nlInput').value='';
   document.getElementById('nlParseResult').style.display='none';
+  setAllDay(false);
   selectPriority('mid');
   // 신규 추가 시 외부 캘린더가 연결되어 있으면 저장 위치 선택 표시
   const stg = document.getElementById('saveTargetGroup');
@@ -1016,9 +1155,12 @@ function openAddModalWithDate(dateStr, timeStr){
   openAddModal();
   document.getElementById('eventDate').value=dateStr;
   if(timeStr){
+    setAllDay(false);
     document.getElementById('eventTime').value=timeStr;
     const [h,mn]=timeStr.split(':').map(Number),tot=h*60+mn+60;
     document.getElementById('eventEndTime').value=fmtTime(Math.floor(tot/60)%24,tot%60);
+  } else {
+    setAllDay(true);
   }
 }
 
@@ -1034,16 +1176,19 @@ async function saveEvent(){
   const date=document.getElementById('eventDate').value;
   if(!title){showToast('⚠️ 제목을 입력해 주세요');return;}
   if(!date){showToast('⚠️ 날짜를 선택해 주세요');return;}
+  const allDay=document.getElementById('eventAllDay').checked;
+  const time=allDay?null:(document.getElementById('eventTime').value||null);
+  const endTime=allDay?null:(document.getElementById('eventEndTime').value||null);
   const saveBtn=document.getElementById('saveBtn');
   saveBtn.disabled=true; saveBtn.textContent='저장 중...';
   try {
     const evt={
       id: editingEventId||uid(), title, date,
-      time: document.getElementById('eventTime').value||null,
-      endTime: document.getElementById('eventEndTime').value||null,
+      time, endTime,
       location: document.getElementById('eventLocation').value.trim()||null,
       note: document.getElementById('eventNote').value.trim()||null,
-      priority: selectedPriority
+      priority: selectedPriority,
+      completed: editingEventId ? isCompleted({ id: editingEventId }) : false
     };
     if (editingEventId && editingEventId.startsWith('gcal_')) {
       // Google Calendar 수정
@@ -1112,8 +1257,11 @@ function showDetail(id){
   tag.textContent=tagLbl[e.priority]; tag.style.background=tagBg[e.priority]; tag.style.color=tagClr[e.priority];
   document.getElementById('detailTitle').textContent=e.title;
   const d=new Date(e.date+'T00:00:00');
-  let body=`<div class="detail-row"><span class="detail-icon">📅</span><div><div class="detail-label">날짜</div>${d.getFullYear()}년 ${d.getMonth()+1}월 ${d.getDate()}일 (${DAYS_KO[d.getDay()]})</div></div>`;
+  const done=isCompleted(e);
+  let body=`<label class="complete-toggle"><input type="checkbox" ${done?'checked':''} onchange="toggleCompleted('${escapeInlineJs(e.id)}', this.checked)"> ${done?'완료된 일정':'완료로 표시'}</label>`;
+  body+=`<div class="detail-row"><span class="detail-icon">📅</span><div><div class="detail-label">날짜</div>${d.getFullYear()}년 ${d.getMonth()+1}월 ${d.getDate()}일 (${DAYS_KO[d.getDay()]})</div></div>`;
   if(e.time) body+=`<div class="detail-row"><span class="detail-icon">🕐</span><div><div class="detail-label">시간</div>${escapeHtml(e.time)}${e.endTime?' – '+escapeHtml(e.endTime):''}</div></div>`;
+  else body+=`<div class="detail-row"><span class="detail-icon">🌞</span><div><div class="detail-label">시간</div>종일 일정</div></div>`;
   if(e.location) body+=`<div class="detail-row"><span class="detail-icon">📍</span><div><div class="detail-label">장소</div>${escapeHtml(e.location)}</div></div>`;
   if(e.note) body+=`<div class="detail-row"><span class="detail-icon">📝</span><div><div class="detail-label">메모</div>${escapeHtml(e.note)}</div></div>`;
   const insight=getEventInsight(e);
@@ -1183,6 +1331,7 @@ async function editCurrentEvent(){
   document.getElementById('eventDate').value=e.date;
   document.getElementById('eventTime').value=e.time||'';
   document.getElementById('eventEndTime').value=e.endTime||'';
+  setAllDay(!e.time);
   document.getElementById('eventLocation').value=e.location||'';
   document.getElementById('eventNote').value=e.note||'';
   document.getElementById('nlInput').value='';
@@ -1440,6 +1589,7 @@ function checkUpcomingEvents() {
 
   allEvents().forEach(e => {
     if (!e.time) return;
+    if (isCompleted(e)) return;
     if (e.date !== todayStr) return;
 
     const eventMin = parseTime(e.time);

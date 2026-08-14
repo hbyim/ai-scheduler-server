@@ -90,6 +90,7 @@ def to_front(e):
         'location': e.get('location'),
         'note':     e.get('note'),
         'priority': e.get('priority', 'mid'),
+        'completed': bool(e.get('completed')),
     }
 
 # ─── Supabase settings (key-value) ────────────────────────────────────────────
