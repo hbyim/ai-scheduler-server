@@ -1,11 +1,11 @@
 {
-  "name": "AI 일정관리",
-  "short_name": "일정관리",
-  "description": "AI 기반 스마트 일정관리 앱",
+  "name": "일정",
+  "short_name": "일정",
+  "description": "할 일, 노트, 캘린더를 한곳에서 정리하는 일정 앱",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#fafafa",
-  "theme_color": "#3b5bdb",
+  "background_color": "#f3f1ec",
+  "theme_color": "#3d3a36",
   "orientation": "portrait",
   "icons": [
     {

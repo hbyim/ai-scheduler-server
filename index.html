@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>AI 일정관리</title>
-  <meta name="theme-color" content="#3b5bdb">
+  <title>일정</title>
+  <meta name="theme-color" content="#3d3a36">
   <style>
     body {
       margin: 0;
@@ -12,16 +12,16 @@
       display: grid;
       place-items: center;
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-      color: #374499;
-      background: #f7f8fc;
+      color: #2c2a26;
+      background: #f3f1ec;
     }
     .loading { text-align: center; line-height: 1.7; }
     .spinner {
       width: 28px;
       height: 28px;
       margin: 0 auto 12px;
-      border: 3px solid #dce3ff;
-      border-top-color: #3b5bdb;
+      border: 3px solid #e6e2d8;
+      border-top-color: #3d3a36;
       border-radius: 50%;
       animation: spin .7s linear infinite;
     }
@@ -31,12 +31,12 @@
 <body>
   <div class="loading" id="loading">
     <div class="spinner"></div>
-    AI 일정관리를 불러오는 중입니다…
+    일정을 불러오는 중입니다…
   </div>
   <script>
     (async () => {
       try {
-        const response = await fetch('./static/index.html?v=allday-complete-v1', {
+        const response = await fetch('./static/index.html?v=arch-ui-v1', {
           cache: 'no-store',
         });
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
