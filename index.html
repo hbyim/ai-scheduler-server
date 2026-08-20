@@ -36,7 +36,7 @@
   <script>
     (async () => {
       try {
-        const response = await fetch('./static/index.html?v=sync-gcal-v1', {
+        const response = await fetch('./static/index.html?v=gcal-oauth-v2', {
           cache: 'no-store',
         });
         if (!response.ok) throw new Error(`HTTP ${response.status}`);

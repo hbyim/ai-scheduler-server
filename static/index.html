@@ -407,7 +407,11 @@
       <!-- Google 캘린더 -->
       <div class="set-card">
         <h4>Google 캘린더</h4>
-        <div class="muted" style="margin-bottom:8px">한 기기에서 로그인하면 다른 기기에도 같은 캘린더가 보입니다.</div>
+        <div class="muted" style="margin-bottom:8px">Google Cloud Console의 클라이언트 ID와 보안 비밀번호를 한 번 저장한 뒤 로그인하세요. 리디렉션 URI는 아래 주소와 같아야 합니다.</div>
+        <input class="fi" id="gcalClientId" placeholder="클라이언트 ID" style="margin-bottom:6px" autocomplete="off">
+        <input class="fi" id="gcalClientSecret" type="password" placeholder="클라이언트 보안 비밀번호" style="margin-bottom:6px" autocomplete="off">
+        <input class="fi" id="gcalRedirectUri" placeholder="리디렉션 URI" style="margin-bottom:8px" value="https://yimschedulers.netlify.app/.netlify/functions/gcal/callback">
+        <button class="ghost" style="margin-bottom:12px" onclick="saveGoogleOAuth()">연동 정보 저장</button>
         <div id="gcalConnected" style="display:none">
           <div class="muted" style="margin-bottom:8px">연결됨 · <span id="gcalEventCount">0</span>개</div>
           <button class="ghost" onclick="refreshGCal()">새로고침</button>
@@ -1127,7 +1131,7 @@ function openAddModalWithDate(dateStr, timeStr){
 }
 function closeModal(id){ document.getElementById(id).style.display='none'; }
 function closeModalOnOverlay(e){ if(e.target===e.currentTarget) closeModal(e.currentTarget.id); }
-function openSettings(){ renderSpaces(); document.getElementById('settingsModal').style.display='flex'; }
+function openSettings(){ renderSpaces(); loadGoogleOAuthForm(); document.getElementById('settingsModal').style.display='flex'; }
 function selectPriority(p){ selectedPriority=p; ['high','mid','low'].forEach(x=>{ const el=document.getElementById('pri-'+x); if(el) el.classList.toggle('active', x===p); }); }
 function toggleAllDayFields(){
   const on=document.getElementById('eventAllDay').checked;
@@ -1266,19 +1270,48 @@ function updateGCalUI() {
   b.style.display = gcalAuthenticated ? 'none' : '';
   const c=document.getElementById('gcalEventCount'); if (c && gcalAuthenticated) c.textContent = gcalEvents.length;
 }
+async function loadGoogleOAuthForm() {
+  try {
+    const r = await gcalFetch('/oauth');
+    const data = await r.json();
+    const idEl = document.getElementById('gcalClientId');
+    const uriEl = document.getElementById('gcalRedirectUri');
+    if (idEl && data.client_id) idEl.value = data.client_id;
+    if (uriEl) uriEl.value = data.redirect_uri || 'https://yimschedulers.netlify.app/.netlify/functions/gcal/callback';
+  } catch {}
+}
+async function saveGoogleOAuth() {
+  const client_id = (document.getElementById('gcalClientId')?.value || '').trim();
+  const client_secret = (document.getElementById('gcalClientSecret')?.value || '').trim();
+  const redirect_uri = (document.getElementById('gcalRedirectUri')?.value || '').trim()
+    || 'https://yimschedulers.netlify.app/.netlify/functions/gcal/callback';
+  if (!client_id || !client_secret) { showToast('클라이언트 ID와 보안 비밀번호를 입력하세요', 5000); return; }
+  try {
+    const r = await gcalFetch('/oauth', { method:'POST', body: JSON.stringify({ client_id, client_secret, redirect_uri }) });
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(data.error || `저장 실패 (${r.status})`);
+    const secretEl = document.getElementById('gcalClientSecret');
+    if (secretEl) secretEl.value = '';
+    showToast('Google 연동 정보를 저장했습니다. 이제 로그인하세요.');
+  } catch (e) { showToast('연동 정보 저장 실패: ' + e.message, 6000); }
+}
 function loginWithGoogle() {
-  gcalFetch('/api/auth/google').then(r => { if(!r.ok) throw new Error(`서버 응답 오류 (${r.status})`); return r.json(); })
+  gcalFetch('/api/auth/google').then(async r => {
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(data.error || `서버 응답 오류 (${r.status})`);
+    return data;
+  })
     .then(({ url, error }) => {
-      if (error) { showToast(error, 5000); return; }
-      if (!url) { showToast('Google 인증 URL을 받지 못했습니다. Netlify에 GOOGLE_CLIENT_ID를 설정하세요', 6000); return; }
+      if (error) { showToast(error, 6000); return; }
+      if (!url) { showToast('Google 인증 URL을 받지 못했습니다. 설정에서 클라이언트 ID를 저장하세요', 6000); return; }
       const popup = window.open(url, 'google-auth', 'width=520,height=620,left=200,top=100');
       if (!popup) { showToast('팝업이 차단되었습니다', 5000); return; }
       const onMsg = async (e) => {
         if (e.data === 'google_auth_success') { window.removeEventListener('message', onMsg); gcalAuthenticated=true; updateGCalUI(); await loadGCalEvents(); showToast('Google 캘린더가 연결되었습니다'); }
-        else if (e.data === 'google_auth_error') { window.removeEventListener('message', onMsg); showToast('Google 로그인 실패. 리디렉션 URI에 콜백 주소가 등록됐는지 확인하세요', 6000); }
+        else if (e.data === 'google_auth_error') { window.removeEventListener('message', onMsg); showToast('Google 로그인 실패. 팝업의 오류 문구와 리디렉션 URI를 확인하세요', 7000); }
       };
       window.addEventListener('message', onMsg);
-    }).catch(e => showToast('Google 로그인 실패: '+e.message, 6000));
+    }).catch(e => showToast('Google 로그인 실패: '+e.message, 7000));
 }
 async function logoutGCal() { await gcalFetch('/api/auth/logout', { method:'POST' }); gcalAuthenticated=false; gcalEvents=[]; updateGCalUI(); renderAll(); }
 async function refreshGCal() { await loadGCalEvents(); showToast('Google 캘린더를 새로고침했습니다'); }

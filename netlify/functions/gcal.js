@@ -70,14 +70,21 @@ async function settingDel(key) {
   });
 }
 
-function clientId() { return process.env.GOOGLE_CLIENT_ID || ''; }
-function clientSecret() { return process.env.GOOGLE_CLIENT_SECRET || ''; }
+const DEFAULT_REDIRECT = 'https://yimschedulers.netlify.app/.netlify/functions/gcal/callback';
 
-function redirectUri(event) {
-  if (process.env.GOOGLE_REDIRECT_URI) return process.env.GOOGLE_REDIRECT_URI;
-  const host = event.headers['x-forwarded-host'] || event.headers.host || 'yimschedulers.netlify.app';
-  const proto = event.headers['x-forwarded-proto'] || 'https';
-  return `${proto}://${host}/.netlify/functions/gcal/callback`;
+function parseStored(raw) {
+  if (!raw) return {};
+  if (typeof raw === 'object') return raw;
+  try { return JSON.parse(raw); } catch { return {}; }
+}
+
+async function loadOauth() {
+  const stored = parseStored(await settingGet('google_oauth'));
+  return {
+    client_id: String(stored.client_id || process.env.GOOGLE_CLIENT_ID || '').trim(),
+    client_secret: String(stored.client_secret || process.env.GOOGLE_CLIENT_SECRET || '').trim(),
+    redirect_uri: String(stored.redirect_uri || process.env.GOOGLE_REDIRECT_URI || DEFAULT_REDIRECT).trim(),
+  };
 }
 
 function normalizeRoute(path = '') {
@@ -168,14 +175,14 @@ async function saveTokens(tokens) {
   }));
 }
 
-async function refreshAccessToken(tokens) {
-  if (!tokens?.refresh_token) return null;
+async function refreshAccessToken(tokens, oauth) {
+  if (!tokens?.refresh_token || !oauth.client_id || !oauth.client_secret) return null;
   const res = await fetch('https://oauth2.googleapis.com/token', {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body: new URLSearchParams({
-      client_id: clientId(),
-      client_secret: clientSecret(),
+      client_id: oauth.client_id,
+      client_secret: oauth.client_secret,
       refresh_token: tokens.refresh_token,
       grant_type: 'refresh_token',
     }),
@@ -186,11 +193,11 @@ async function refreshAccessToken(tokens) {
   return { ...tokens, ...refreshed };
 }
 
-async function getAccessToken() {
-  let tokens = await readTokens();
+async function getAccessToken(oauth) {
+  const tokens = await readTokens();
   if (!tokens?.access_token && !tokens?.refresh_token) return null;
   if (tokens.refresh_token) {
-    const refreshed = await refreshAccessToken(tokens);
+    const refreshed = await refreshAccessToken(tokens, oauth);
     if (refreshed?.access_token) return refreshed.access_token;
   }
   return tokens.access_token || null;
@@ -227,13 +234,44 @@ exports.handler = async function handler(event) {
       return jsonResponse(200, { authenticated: Boolean(tokens?.refresh_token || tokens?.access_token) }, origin);
     }
 
+    const oauth = await loadOauth();
+
+    if (route === '/oauth' && method === 'GET') {
+      return jsonResponse(200, {
+        configured: Boolean(oauth.client_id && oauth.client_secret),
+        client_id: oauth.client_id,
+        redirect_uri: oauth.redirect_uri,
+      }, origin);
+    }
+
+    if (route === '/oauth' && method === 'POST') {
+      const data = event.body ? JSON.parse(event.body) : {};
+      const next = {
+        client_id: String(data.client_id || oauth.client_id || '').trim(),
+        client_secret: String(data.client_secret || oauth.client_secret || '').trim(),
+        redirect_uri: String(data.redirect_uri || oauth.redirect_uri || DEFAULT_REDIRECT).trim(),
+      };
+      if (!next.client_id || !next.client_secret) {
+        return jsonResponse(400, { error: '클라이언트 ID와 보안 비밀번호가 필요합니다.' }, origin);
+      }
+      await settingSet('google_oauth', JSON.stringify(next));
+      return jsonResponse(200, {
+        ok: true,
+        configured: true,
+        client_id: next.client_id,
+        redirect_uri: next.redirect_uri,
+      }, origin);
+    }
+
     if (route === '/google' && method === 'GET') {
-      if (!clientId()) {
-        return jsonResponse(503, { error: 'GOOGLE_CLIENT_ID가 설정되지 않았습니다' }, origin);
+      if (!oauth.client_id) {
+        return jsonResponse(503, {
+          error: 'Google 클라이언트 ID가 없습니다. 설정에서 클라이언트 ID와 보안 비밀번호를 저장한 뒤 다시 로그인하세요.',
+        }, origin);
       }
       const params = new URLSearchParams({
-        client_id: clientId(),
-        redirect_uri: redirectUri(event),
+        client_id: oauth.client_id,
+        redirect_uri: oauth.redirect_uri,
         response_type: 'code',
         scope: GCAL_SCOPE,
         access_type: 'offline',
@@ -245,26 +283,34 @@ exports.handler = async function handler(event) {
 
     if (route === '/callback' && method === 'GET') {
       let msg = 'google_auth_error';
-      if (!qs.error && qs.code && clientId() && clientSecret()) {
-        const res = await fetch('https://oauth2.googleapis.com/token', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-          body: new URLSearchParams({
-            client_id: clientId(),
-            client_secret: clientSecret(),
-            code: qs.code,
-            redirect_uri: redirectUri(event),
-            grant_type: 'authorization_code',
-          }),
-        });
-        if (res.ok) {
-          const tokens = await res.json();
-          await saveTokens(tokens);
-          msg = 'google_auth_success';
+      let detail = qs.error || '';
+      if (!qs.error && qs.code) {
+        if (!oauth.client_id || !oauth.client_secret) {
+          detail = '설정에서 Google 클라이언트 ID와 보안 비밀번호를 먼저 저장하세요.';
+        } else {
+          const res = await fetch('https://oauth2.googleapis.com/token', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+            body: new URLSearchParams({
+              client_id: oauth.client_id,
+              client_secret: oauth.client_secret,
+              code: qs.code,
+              redirect_uri: oauth.redirect_uri,
+              grant_type: 'authorization_code',
+            }),
+          });
+          const payload = await res.json().catch(() => ({}));
+          if (res.ok && payload.access_token) {
+            await saveTokens(payload);
+            msg = 'google_auth_success';
+          } else {
+            detail = payload.error_description || payload.error || `token ${res.status}`;
+          }
         }
       }
+      const safe = String(detail).replace(/[\\'"]/g, '');
       return htmlResponse(
-        `<html><body><script>window.opener&&window.opener.postMessage("${msg}","*");window.close();</script></body></html>`
+        `<html><body style="font-family:sans-serif;padding:24px">${msg === 'google_auth_success' ? '로그인되었습니다. 창을 닫아도 됩니다.' : '로그인에 실패했습니다.' + (safe ? `<div style="margin-top:8px;color:#b4564a">${safe}</div>` : '')}<script>window.opener&&window.opener.postMessage("${msg}","*");${msg === 'google_auth_success' ? 'window.close();' : ''}</script></body></html>`
       );
     }
 
@@ -273,7 +319,7 @@ exports.handler = async function handler(event) {
       return jsonResponse(200, { ok: true }, origin);
     }
 
-    const accessToken = await getAccessToken();
+    const accessToken = await getAccessToken(oauth);
     if (!accessToken) return jsonResponse(401, { error: 'Not authenticated' }, origin);
 
     if (route === '/events' && method === 'GET') {
