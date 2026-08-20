@@ -12,6 +12,19 @@
   status = 200
   force = true
 
+# GitHub Pages에서 사용하는 Google Calendar 프록시
+[[redirects]]
+  from = "/api/gcal/*"
+  to = "/.netlify/functions/gcal/:splat"
+  status = 200
+  force = true
+
+[[redirects]]
+  from = "/api/auth/*"
+  to = "/.netlify/functions/gcal/:splat"
+  status = 200
+  force = true
+
 # /api/* → serverless function으로 라우팅
 [[redirects]]
   from = "/api/*"

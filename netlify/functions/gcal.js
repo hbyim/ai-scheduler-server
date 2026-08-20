@@ -1,0 +1,314 @@
+const TIMEZONE = 'Asia/Seoul';
+const GCAL_API = 'https://www.googleapis.com/calendar/v3';
+const GCAL_SCOPE = 'https://www.googleapis.com/auth/calendar';
+const ALLOWED_ORIGINS = new Set([
+  'https://hbyim.github.io',
+  'https://yimschedulers.netlify.app',
+]);
+
+const SB_URL = (process.env.SUPABASE_URL || 'https://hgnltcwzufcvzxwqgsfy.supabase.co').replace(/\/$/, '');
+const SB_KEY = process.env.SUPABASE_KEY || 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Imhnbmx0Y3d6dWZjdnp4d3Fnc2Z5Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3Nzk3NjM4MTksImV4cCI6MjA5NTMzOTgxOX0.E-ZvXk2y19vaCxZkJmuH4bJ7diA1C7OYMQgpOIZqkOI';
+
+function corsHeaders(origin) {
+  return {
+    'Access-Control-Allow-Origin': ALLOWED_ORIGINS.has(origin)
+      ? origin
+      : 'https://hbyim.github.io',
+    'Access-Control-Allow-Headers': 'Content-Type',
+    'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
+    'Content-Type': 'application/json; charset=utf-8',
+    Vary: 'Origin',
+  };
+}
+
+function jsonResponse(statusCode, data, origin) {
+  return {
+    statusCode,
+    headers: corsHeaders(origin),
+    body: JSON.stringify(data),
+  };
+}
+
+function htmlResponse(body) {
+  return {
+    statusCode: 200,
+    headers: { 'Content-Type': 'text/html; charset=utf-8' },
+    body,
+  };
+}
+
+function sbHeaders(prefer = 'return=representation') {
+  return {
+    apikey: SB_KEY,
+    Authorization: `Bearer ${SB_KEY}`,
+    'Content-Type': 'application/json',
+    Prefer: prefer,
+  };
+}
+
+async function settingGet(key) {
+  const res = await fetch(`${SB_URL}/rest/v1/settings?key=eq.${encodeURIComponent(key)}&select=value`, {
+    headers: sbHeaders(),
+  });
+  if (!res.ok) return null;
+  const rows = await res.json();
+  return rows[0]?.value || null;
+}
+
+async function settingSet(key, value) {
+  await fetch(`${SB_URL}/rest/v1/settings`, {
+    method: 'POST',
+    headers: sbHeaders('resolution=merge-duplicates,return=minimal'),
+    body: JSON.stringify({ key, value }),
+  });
+}
+
+async function settingDel(key) {
+  await fetch(`${SB_URL}/rest/v1/settings?key=eq.${encodeURIComponent(key)}`, {
+    method: 'DELETE',
+    headers: sbHeaders('return=minimal'),
+  });
+}
+
+function clientId() { return process.env.GOOGLE_CLIENT_ID || ''; }
+function clientSecret() { return process.env.GOOGLE_CLIENT_SECRET || ''; }
+
+function redirectUri(event) {
+  if (process.env.GOOGLE_REDIRECT_URI) return process.env.GOOGLE_REDIRECT_URI;
+  const host = event.headers['x-forwarded-host'] || event.headers.host || 'yimschedulers.netlify.app';
+  const proto = event.headers['x-forwarded-proto'] || 'https';
+  return `${proto}://${host}/.netlify/functions/gcal/callback`;
+}
+
+function normalizeRoute(path = '') {
+  return path
+    .replace(/^\/\.netlify\/functions\/gcal/, '')
+    .replace(/^\/api\/gcal/, '')
+    .replace(/^\/api\/auth/, '')
+    .replace(/\/+$/, '') || '/';
+}
+
+function pad(n) { return String(n).padStart(2, '0'); }
+
+function gcalToApp(ev) {
+  const start = ev.start || {};
+  const end = ev.end || {};
+  let date = '';
+  let time = null;
+  let endTime = null;
+  if (start.dateTime) {
+    const dt = new Date(start.dateTime);
+    date = `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())}`;
+    time = `${pad(dt.getHours())}:${pad(dt.getMinutes())}`;
+  } else {
+    date = start.date || '';
+  }
+  if (end.dateTime) {
+    const dt = new Date(end.dateTime);
+    endTime = `${pad(dt.getHours())}:${pad(dt.getMinutes())}`;
+  }
+  return {
+    id: `gcal_${ev.id}`,
+    gcalId: ev.id,
+    title: ev.summary || '(제목 없음)',
+    date,
+    time,
+    endTime,
+    location: ev.location || null,
+    note: ev.description || null,
+    priority: 'mid',
+    source: 'gcal',
+  };
+}
+
+function appToGcal(data) {
+  const date = data.date || '';
+  const time = data.time;
+  const endTime = data.endTime;
+  let start;
+  let end;
+  if (time) {
+    start = { dateTime: `${date}T${time}:00`, timeZone: TIMEZONE };
+    if (endTime) {
+      end = { dateTime: `${date}T${endTime}:00`, timeZone: TIMEZONE };
+    } else {
+      const [h, m] = time.split(':').map(Number);
+      const tot = (h * 60 + m + 60) % (24 * 60);
+      end = {
+        dateTime: `${date}T${pad(Math.floor(tot / 60))}:${pad(tot % 60)}:00`,
+        timeZone: TIMEZONE,
+      };
+    }
+  } else {
+    start = { date };
+    const next = new Date(`${date}T00:00:00`);
+    next.setDate(next.getDate() + 1);
+    end = { date: `${next.getFullYear()}-${pad(next.getMonth() + 1)}-${pad(next.getDate())}` };
+  }
+  return {
+    summary: data.title || '',
+    location: data.location || '',
+    description: data.note || '',
+    start,
+    end,
+  };
+}
+
+async function readTokens() {
+  const raw = await settingGet('google_tokens');
+  if (!raw) return null;
+  try { return JSON.parse(raw); } catch { return null; }
+}
+
+async function saveTokens(tokens) {
+  const current = (await readTokens()) || {};
+  await settingSet('google_tokens', JSON.stringify({
+    access_token: tokens.access_token || current.access_token,
+    refresh_token: tokens.refresh_token || current.refresh_token,
+  }));
+}
+
+async function refreshAccessToken(tokens) {
+  if (!tokens?.refresh_token) return null;
+  const res = await fetch('https://oauth2.googleapis.com/token', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      client_id: clientId(),
+      client_secret: clientSecret(),
+      refresh_token: tokens.refresh_token,
+      grant_type: 'refresh_token',
+    }),
+  });
+  if (!res.ok) return null;
+  const refreshed = await res.json();
+  await saveTokens({ ...tokens, ...refreshed });
+  return { ...tokens, ...refreshed };
+}
+
+async function getAccessToken() {
+  let tokens = await readTokens();
+  if (!tokens?.access_token && !tokens?.refresh_token) return null;
+  if (tokens.refresh_token) {
+    const refreshed = await refreshAccessToken(tokens);
+    if (refreshed?.access_token) return refreshed.access_token;
+  }
+  return tokens.access_token || null;
+}
+
+async function gcalRequest(method, path, accessToken, body) {
+  const res = await fetch(`${GCAL_API}${path}`, {
+    method,
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const text = await res.text();
+  let json = null;
+  try { json = text ? JSON.parse(text) : null; } catch { json = { error: text }; }
+  return { ok: res.ok, status: res.status, json };
+}
+
+exports.handler = async function handler(event) {
+  const origin = event.headers?.origin || event.headers?.Origin || '';
+  if (event.httpMethod === 'OPTIONS') {
+    return { statusCode: 204, headers: corsHeaders(origin), body: '' };
+  }
+
+  const route = normalizeRoute(event.path);
+  const method = event.httpMethod || 'GET';
+  const qs = event.queryStringParameters || {};
+
+  try {
+    if ((route === '/status' || route === '/') && method === 'GET') {
+      const tokens = await readTokens();
+      return jsonResponse(200, { authenticated: Boolean(tokens?.refresh_token || tokens?.access_token) }, origin);
+    }
+
+    if (route === '/google' && method === 'GET') {
+      if (!clientId()) {
+        return jsonResponse(503, { error: 'GOOGLE_CLIENT_ID가 설정되지 않았습니다' }, origin);
+      }
+      const params = new URLSearchParams({
+        client_id: clientId(),
+        redirect_uri: redirectUri(event),
+        response_type: 'code',
+        scope: GCAL_SCOPE,
+        access_type: 'offline',
+        prompt: 'consent',
+        include_granted_scopes: 'true',
+      });
+      return jsonResponse(200, { url: `https://accounts.google.com/o/oauth2/v2/auth?${params}` }, origin);
+    }
+
+    if (route === '/callback' && method === 'GET') {
+      let msg = 'google_auth_error';
+      if (!qs.error && qs.code && clientId() && clientSecret()) {
+        const res = await fetch('https://oauth2.googleapis.com/token', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: new URLSearchParams({
+            client_id: clientId(),
+            client_secret: clientSecret(),
+            code: qs.code,
+            redirect_uri: redirectUri(event),
+            grant_type: 'authorization_code',
+          }),
+        });
+        if (res.ok) {
+          const tokens = await res.json();
+          await saveTokens(tokens);
+          msg = 'google_auth_success';
+        }
+      }
+      return htmlResponse(
+        `<html><body><script>window.opener&&window.opener.postMessage("${msg}","*");window.close();</script></body></html>`
+      );
+    }
+
+    if (route === '/logout' && method === 'POST') {
+      await settingDel('google_tokens');
+      return jsonResponse(200, { ok: true }, origin);
+    }
+
+    const accessToken = await getAccessToken();
+    if (!accessToken) return jsonResponse(401, { error: 'Not authenticated' }, origin);
+
+    if (route === '/events' && method === 'GET') {
+      const now = new Date();
+      const timeMin = new Date(now.getTime() - 30 * 86400000).toISOString();
+      const timeMax = new Date(now.getTime() + 90 * 86400000).toISOString();
+      const path = `/calendars/primary/events?timeMin=${encodeURIComponent(timeMin)}&timeMax=${encodeURIComponent(timeMax)}&singleEvents=true&orderBy=startTime&maxResults=250`;
+      const result = await gcalRequest('GET', path, accessToken);
+      if (!result.ok) return jsonResponse(result.status, { error: result.json }, origin);
+      return jsonResponse(200, (result.json.items || []).map(gcalToApp), origin);
+    }
+
+    const data = event.body ? JSON.parse(event.body) : {};
+    if (route === '/events' && method === 'POST') {
+      const result = await gcalRequest('POST', '/calendars/primary/events', accessToken, appToGcal(data));
+      if (!result.ok) return jsonResponse(result.status, { error: result.json }, origin);
+      return jsonResponse(201, gcalToApp(result.json), origin);
+    }
+
+    const match = /^\/events\/(.+)$/.exec(route);
+    if (match && method === 'PUT') {
+      const gid = decodeURIComponent(match[1]);
+      const result = await gcalRequest('PUT', `/calendars/primary/events/${gid}`, accessToken, appToGcal(data));
+      if (!result.ok) return jsonResponse(result.status, { error: result.json }, origin);
+      return jsonResponse(200, gcalToApp(result.json), origin);
+    }
+    if (match && method === 'DELETE') {
+      const gid = decodeURIComponent(match[1]);
+      const result = await gcalRequest('DELETE', `/calendars/primary/events/${gid}`, accessToken);
+      if (!result.ok && result.status !== 204) return jsonResponse(result.status, { error: result.json }, origin);
+      return jsonResponse(200, { ok: true }, origin);
+    }
+
+    return jsonResponse(404, { error: 'Not found' }, origin);
+  } catch (error) {
+    return jsonResponse(500, { error: error.message || String(error) }, origin);
+  }
+};

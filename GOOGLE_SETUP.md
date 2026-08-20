@@ -53,9 +53,12 @@ create policy "allow all" on settings for all using (true) with check (true);
 4. 이름: `ai-scheduler-web`
 5. **승인된 리디렉션 URI** → **URI 추가**:
    ```
-   https://your-app-name.netlify.app/api/auth/callback
+   https://yimschedulers.netlify.app/.netlify/functions/gcal/callback
    ```
-   > `your-app-name`을 실제 Netlify 앱 이름으로 교체하세요.
+   기존에 아래 주소가 등록되어 있다면 그대로 두어도 됩니다.
+   ```
+   https://yimschedulers.netlify.app/api/auth/callback
+   ```
 6. **만들기** 클릭
 7. 팝업에서 **클라이언트 ID**와 **클라이언트 보안 비밀번호** 복사 (어딘가에 저장해 두세요)
 

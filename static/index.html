@@ -407,6 +407,7 @@
       <!-- Google 캘린더 -->
       <div class="set-card">
         <h4>Google 캘린더</h4>
+        <div class="muted" style="margin-bottom:8px">한 기기에서 로그인하면 다른 기기에도 같은 캘린더가 보입니다.</div>
         <div id="gcalConnected" style="display:none">
           <div class="muted" style="margin-bottom:8px">연결됨 · <span id="gcalEventCount">0</span>개</div>
           <button class="ghost" onclick="refreshGCal()">새로고침</button>
@@ -464,6 +465,7 @@
 <script>
 const API_BASE = window.__API_BASE__ || '';
 const ICLOUD_API_BASE = window.__ICLOUD_API_BASE__ || API_BASE;
+const GCAL_API_BASE = window.__GCAL_API_BASE__ || API_BASE;
 const HOUR_START = 7, HOUR_END = 22, HOUR_H = 56;
 const DAYS_KO = ['일','월','화','수','목','금','토'];
 const MONTHS_KO = ['1월','2월','3월','4월','5월','6월','7월','8월','9월','10월','11월','12월'];
@@ -480,6 +482,9 @@ let _sbUrl = 'https://hgnltcwzufcvzxwqgsfy.supabase.co';
 let _sbKey = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Imhnbmx0Y3d6dWZjdnp4d3Fnc2Z5Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3Nzk3NjM4MTksImV4cCI6MjA5NTMzOTgxOX0.E-ZvXk2y19vaCxZkJmuH4bJ7diA1C7OYMQgpOIZqkOI';
 let completedIds = new Set();
 let supabaseHasCompleted = false;
+let supabaseHasSettings = null;
+let localStateUpdatedAt = 0;
+let cloudSaveTimer = null;
 let spaces = [];
 let inbox = [];
 let notes = [];
@@ -516,19 +521,93 @@ async function throwICloudRequestError(response, fallbackMessage) {
   throw new Error(message || `${fallbackMessage} (${response.status})`);
 }
 
+function gcalFetch(path, options = {}) {
+  const headers = { 'Content-Type': 'application/json', ...(options.headers || {}) };
+  const target = GCAL_API_BASE
+    ? GCAL_API_BASE + path.replace(/^\/api\/gcal/, '').replace(/^\/api\/auth/, '')
+    : API_BASE + path;
+  return fetch(target, { ...options, headers });
+}
+
 function loadLocalState() {
   try { completedIds = new Set(JSON.parse(localStorage.getItem('completedEventIds') || '[]')); } catch { completedIds = new Set(); }
   try { spaces = JSON.parse(localStorage.getItem('archSpaces') || 'null') || DEFAULT_SPACES.slice(); } catch { spaces = DEFAULT_SPACES.slice(); }
   try { inbox = JSON.parse(localStorage.getItem('archInbox') || '[]'); } catch { inbox = []; }
   try { notes = JSON.parse(localStorage.getItem('archNotes') || '[]'); } catch { notes = []; }
   try { eventMeta = JSON.parse(localStorage.getItem('archEventMeta') || '{}'); } catch { eventMeta = {}; }
+  localStateUpdatedAt = Number(localStorage.getItem('archStateUpdatedAt') || 0) || 0;
 }
-function persistLocal() {
+function writeLocalCache() {
   localStorage.setItem('completedEventIds', JSON.stringify([...completedIds]));
   localStorage.setItem('archSpaces', JSON.stringify(spaces));
   localStorage.setItem('archInbox', JSON.stringify(inbox));
   localStorage.setItem('archNotes', JSON.stringify(notes));
   localStorage.setItem('archEventMeta', JSON.stringify(eventMeta));
+  localStorage.setItem('archStateUpdatedAt', String(localStateUpdatedAt));
+}
+function persistLocal() {
+  localStateUpdatedAt = Date.now();
+  writeLocalCache();
+  scheduleCloudSave();
+}
+function scheduleCloudSave() {
+  clearTimeout(cloudSaveTimer);
+  cloudSaveTimer = setTimeout(() => { persistCloud().catch(() => {}); }, 400);
+}
+function snapshotState() {
+  return {
+    spaces, inbox, notes, eventMeta,
+    completedIds: [...completedIds],
+    updatedAt: localStateUpdatedAt,
+  };
+}
+function mergeById(preferred, fallback) {
+  const map = new Map();
+  (fallback || []).forEach(item => { if (item?.id) map.set(item.id, item); });
+  (preferred || []).forEach(item => { if (item?.id) map.set(item.id, item); });
+  return [...map.values()];
+}
+function applyCloudState(cloud) {
+  const cloudUpdated = Number(cloud.updatedAt || 0);
+  const cloudNewer = cloudUpdated >= localStateUpdatedAt;
+  const preferredInbox = cloudNewer ? cloud.inbox : inbox;
+  const fallbackInbox = cloudNewer ? inbox : cloud.inbox;
+  inbox = mergeById(preferredInbox, fallbackInbox);
+  notes = mergeById(cloudNewer ? cloud.notes : notes, cloudNewer ? notes : cloud.notes);
+  if (Array.isArray(cloud.spaces) && cloud.spaces.length) {
+    spaces = cloudNewer ? cloud.spaces : (spaces.length ? spaces : cloud.spaces);
+  }
+  eventMeta = cloudNewer
+    ? { ...(cloud.eventMeta || {}), ...eventMeta, ...(cloud.eventMeta || {}) }
+    : { ...(cloud.eventMeta || {}), ...eventMeta };
+  (cloud.completedIds || []).forEach(id => completedIds.add(id));
+  if (cloudNewer) localStateUpdatedAt = Math.max(localStateUpdatedAt, cloudUpdated);
+  writeLocalCache();
+}
+async function loadCloudState() {
+  if (!_sbUrl || !_sbKey) return;
+  try {
+    const res = await fetch(`${_sbUrl}/rest/v1/settings?key=eq.app_state&select=value`, { headers: _sbHeaders() });
+    if (!res.ok) { supabaseHasSettings = false; return; }
+    supabaseHasSettings = true;
+    const rows = await res.json();
+    if (!rows.length) { await persistCloud(); return; }
+    const cloud = JSON.parse(rows[0].value);
+    applyCloudState(cloud);
+    await persistCloud();
+  } catch {
+    supabaseHasSettings = false;
+  }
+}
+async function persistCloud() {
+  if (!_sbUrl || !_sbKey || supabaseHasSettings === false) return;
+  const body = JSON.stringify({ key: 'app_state', value: JSON.stringify(snapshotState()) });
+  const res = await fetch(`${_sbUrl}/rest/v1/settings`, {
+    method: 'POST',
+    headers: { ..._sbHeaders(), Prefer: 'resolution=merge-duplicates,return=minimal' },
+    body,
+  });
+  supabaseHasSettings = res.ok;
 }
 function spaceOf(id) { return spaces.find(s => s.id === id) || spaces[0] || DEFAULT_SPACES[1]; }
 function itemSpace(e) { return spaceOf((e && (e.spaceId || eventMeta[e.id]?.spaceId)) || 'personal'); }
@@ -643,8 +722,8 @@ async function loadEvents() {
     if (!res.ok) throw new Error(`Supabase ${res.status}: ${await res.text()}`);
     events = (await res.json()).map(_toFront);
     events.forEach(e => { if (e.completed) completedIds.add(e.id); });
-    persistLocal();
-    setSaveStatus('ok', `${events.length}개 일정`);
+    await loadCloudState();
+    setSaveStatus('ok', `${events.length}개 일정 · 동기화됨`);
     renderAll();
     startAlarmChecker();
     checkGCalAuth();
@@ -1077,7 +1156,7 @@ async function saveEvent(){
       completed: editingEventId ? isCompleted({ id: editingEventId }) : false };
     if (editingEventId && editingEventId.startsWith('gcal_')) {
       const gcalEv = gcalEvents.find(e => e.id === editingEventId);
-      const res = await fetch(`/api/gcal/events/${gcalEv.gcalId}`, { method:'PUT', headers:{'Content-Type':'application/json'}, body: JSON.stringify(evt) });
+      const res = await gcalFetch(`/api/gcal/events/${gcalEv.gcalId}`, { method:'PUT', body: JSON.stringify(evt) });
       if (!res.ok) throw new Error(`gcal update ${res.status}`);
       const idx = gcalEvents.findIndex(e => e.id === editingEventId); if (idx>=0) gcalEvents[idx]=await res.json();
     } else if (editingEventId && editingEventId.startsWith('icloud_')) {
@@ -1088,7 +1167,7 @@ async function saveEvent(){
     } else if (editingEventId) {
       await apiUpdate(editingEventId, evt);
     } else if ((document.getElementById('saveTarget')?.value || 'local') === 'gcal' && gcalAuthenticated) {
-      const res = await fetch('/api/gcal/events', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(evt) });
+      const res = await gcalFetch('/api/gcal/events', { method:'POST', body: JSON.stringify(evt) });
       if (!res.ok) throw new Error(`gcal create ${res.status}`);
       gcalEvents.push(await res.json());
     } else if ((document.getElementById('saveTarget')?.value || 'local') === 'icloud' && icloudConnected) {
@@ -1136,7 +1215,7 @@ async function deleteCurrentEvent(){
   try {
     if (currentEventId.startsWith('gcal_')) {
       const gcalEv = gcalEvents.find(e => e.id === currentEventId);
-      const res = await fetch(`/api/gcal/events/${gcalEv.gcalId}`, { method:'DELETE' });
+      const res = await gcalFetch(`/api/gcal/events/${gcalEv.gcalId}`, { method:'DELETE' });
       if (!res.ok) throw new Error(`gcal delete ${res.status}`);
       gcalEvents = gcalEvents.filter(e => e.id !== currentEventId);
     } else if (currentEventId.startsWith('icloud_')) {
@@ -1167,14 +1246,14 @@ function editCurrentEvent(){
 function renderAll(){ renderSpaces(); renderPanel(); renderCalendar(); }
 
 async function checkGCalAuth() {
-  try { const r = await fetch('/api/auth/status'); gcalAuthenticated = (await r.json()).authenticated; }
+  try { const r = await gcalFetch('/api/auth/status'); gcalAuthenticated = (await r.json()).authenticated; }
   catch { gcalAuthenticated = false; }
   updateGCalUI(); if (gcalAuthenticated) loadGCalEvents();
 }
 async function loadGCalEvents() {
   if (!gcalAuthenticated) return;
   try {
-    const r = await fetch('/api/gcal/events');
+    const r = await gcalFetch('/api/gcal/events');
     if (r.status === 401) { gcalAuthenticated=false; updateGCalUI(); return; }
     if (!r.ok) throw new Error('gcal fetch failed');
     gcalEvents = await r.json(); updateGCalUI(); renderAll();
@@ -1188,20 +1267,20 @@ function updateGCalUI() {
   const c=document.getElementById('gcalEventCount'); if (c && gcalAuthenticated) c.textContent = gcalEvents.length;
 }
 function loginWithGoogle() {
-  fetch('/api/auth/google').then(r => { if(!r.ok) throw new Error(`서버 응답 오류 (${r.status})`); return r.json(); })
+  gcalFetch('/api/auth/google').then(r => { if(!r.ok) throw new Error(`서버 응답 오류 (${r.status})`); return r.json(); })
     .then(({ url, error }) => {
       if (error) { showToast(error, 5000); return; }
-      if (!url) { showToast('Google 인증 URL을 받지 못했습니다', 6000); return; }
+      if (!url) { showToast('Google 인증 URL을 받지 못했습니다. Netlify에 GOOGLE_CLIENT_ID를 설정하세요', 6000); return; }
       const popup = window.open(url, 'google-auth', 'width=520,height=620,left=200,top=100');
       if (!popup) { showToast('팝업이 차단되었습니다', 5000); return; }
       const onMsg = async (e) => {
         if (e.data === 'google_auth_success') { window.removeEventListener('message', onMsg); gcalAuthenticated=true; updateGCalUI(); await loadGCalEvents(); showToast('Google 캘린더가 연결되었습니다'); }
-        else if (e.data === 'google_auth_error') { window.removeEventListener('message', onMsg); showToast('Google 로그인 실패', 6000); }
+        else if (e.data === 'google_auth_error') { window.removeEventListener('message', onMsg); showToast('Google 로그인 실패. 리디렉션 URI에 콜백 주소가 등록됐는지 확인하세요', 6000); }
       };
       window.addEventListener('message', onMsg);
     }).catch(e => showToast('Google 로그인 실패: '+e.message, 6000));
 }
-async function logoutGCal() { await fetch('/api/auth/logout', { method:'POST' }); gcalAuthenticated=false; gcalEvents=[]; updateGCalUI(); renderAll(); }
+async function logoutGCal() { await gcalFetch('/api/auth/logout', { method:'POST' }); gcalAuthenticated=false; gcalEvents=[]; updateGCalUI(); renderAll(); }
 async function refreshGCal() { await loadGCalEvents(); showToast('Google 캘린더를 새로고침했습니다'); }
 
 async function checkICloudStatus() {

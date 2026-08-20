@@ -36,7 +36,7 @@
   <script>
     (async () => {
       try {
-        const response = await fetch('./static/index.html?v=arch-ui-v1', {
+        const response = await fetch('./static/index.html?v=sync-gcal-v1', {
           cache: 'no-store',
         });
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
@@ -62,18 +62,12 @@
           "const ICLOUD_API_BASE = 'https://yimschedulers.netlify.app/.netlify/functions/icloud';"
         );
         html = html.replace(
+          "const GCAL_API_BASE = window.__GCAL_API_BASE__ || API_BASE;",
+          "const GCAL_API_BASE = 'https://yimschedulers.netlify.app/.netlify/functions/gcal';"
+        );
+        html = html.replace(
           "return fetch(ICLOUD_API_BASE + path, { ...options, headers });",
           "const target = ICLOUD_API_BASE ? ICLOUD_API_BASE + path.replace(/^\\/api\\/icloud/, '') : API_BASE + path; return fetch(target, { ...options, headers });"
-        );
-
-        // Google OAuth 백엔드는 아직 구성되지 않았으므로 Google UI만 숨긴다.
-        html = html.replace(
-          /<!-- Google 캘린더 -->[\s\S]*?<!-- iCloud 캘린더 -->/,
-          '<!-- iCloud 캘린더 -->'
-        );
-        html = html.replace(
-          /\s*checkGCalAuth\(\);/,
-          ''
         );
 
         document.open();
