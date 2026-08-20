@@ -1,53 +1,78 @@
 // AI 일정관리 Service Worker
-const CACHE_NAME = 'ai-scheduler-v1';
+const CACHE_NAME = 'ai-scheduler-v2';
+const APP_ASSETS = ['/', '/manifest.json', '/icon-192.png', '/icon-512.png'];
 
-// 설치 시 캐시 (오프라인 기본 지원)
 self.addEventListener('install', event => {
   self.skipWaiting();
   event.waitUntil(
-    caches.open(CACHE_NAME).then(cache =>
-      cache.addAll(['/', '/manifest.json', '/icon-192.png', '/icon-512.png'])
-    )
+    caches.open(CACHE_NAME).then(cache => cache.addAll(APP_ASSETS))
   );
 });
 
 self.addEventListener('activate', event => {
-  event.waitUntil(clients.claim());
+  event.waitUntil(
+    Promise.all([
+      clients.claim(),
+      caches.keys().then(keys =>
+        Promise.all(keys.filter(key => key !== CACHE_NAME).map(key => caches.delete(key)))
+      ),
+    ])
+  );
 });
 
-// 알림 클릭 시 앱 열기
 self.addEventListener('notificationclick', event => {
   event.notification.close();
   const action = event.action;
-
   event.waitUntil(
     clients.matchAll({ type: 'window', includeUncontrolled: true }).then(list => {
-      // 이미 열린 창이 있으면 포커스
       for (const client of list) {
         if ('focus' in client) {
           client.focus();
-          if (action === 'snooze') {
-            client.postMessage({ type: 'SNOOZE_ALARM', eventId: event.notification.tag });
-          } else {
-            client.postMessage({ type: 'DISMISS_ALARM' });
-          }
+          client.postMessage({
+            type: action === 'snooze' ? 'SNOOZE_ALARM' : 'DISMISS_ALARM',
+            eventId: event.notification.tag,
+          });
           return;
         }
       }
-      // 없으면 새 창 열기
       if (clients.openWindow) return clients.openWindow('/');
     })
   );
 });
 
-// 알림 닫기 (X 버튼)
-self.addEventListener('notificationclose', () => {});
-
-// 네트워크 요청 처리 (API는 항상 네트워크, 정적 파일은 캐시 우선)
 self.addEventListener('fetch', event => {
+  if (event.request.method !== 'GET') return;
   const url = new URL(event.request.url);
-  if (url.pathname.startsWith('/api/')) return; // API는 캐시 안 함
+  if (url.pathname.startsWith('/api/') || url.pathname.includes('/.netlify/functions/')) return;
+
+  const isHtml = event.request.mode === 'navigate'
+    || url.pathname.endsWith('/')
+    || url.pathname.endsWith('.html');
+
+  if (isHtml) {
+    event.respondWith(
+      fetch(event.request)
+        .then(response => {
+          if (response.ok) {
+            const copy = response.clone();
+            caches.open(CACHE_NAME).then(cache => cache.put(event.request, copy));
+          }
+          return response;
+        })
+        .catch(() => caches.match(event.request))
+    );
+    return;
+  }
+
   event.respondWith(
-    caches.match(event.request).then(cached => cached || fetch(event.request))
+    caches.match(event.request).then(cached =>
+      cached || fetch(event.request).then(response => {
+        if (response.ok) {
+          const copy = response.clone();
+          caches.open(CACHE_NAME).then(cache => cache.put(event.request, copy));
+        }
+        return response;
+      })
+    )
   );
 });

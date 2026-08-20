@@ -488,7 +488,12 @@ let completedIds = new Set();
 let supabaseHasCompleted = false;
 let supabaseHasSettings = null;
 let localStateUpdatedAt = 0;
+let spacesUpdatedAt = 0;
+let deletedSpaceIds = {};
 let cloudSaveTimer = null;
+let cloudSyncBusy = false;
+let cloudPullTimer = null;
+let cloudSyncBound = false;
 let spaces = [];
 let inbox = [];
 let notes = [];
@@ -533,13 +538,32 @@ function gcalFetch(path, options = {}) {
   return fetch(target, { ...options, headers });
 }
 
+const DEFAULT_SPACE_IDS = new Set(DEFAULT_SPACES.map(s => s.id));
+
+function parseSetting(raw) {
+  if (!raw) return null;
+  if (typeof raw === 'object') return raw;
+  try { return JSON.parse(raw); } catch { return null; }
+}
+function isBuiltinOnlySpaces(list) {
+  if (!Array.isArray(list) || !list.length) return true;
+  return list.every(s => DEFAULT_SPACE_IDS.has(s.id));
+}
+function spacesStamp(state = {}) {
+  const dedicated = Number(state.spacesUpdatedAt || 0);
+  if (dedicated) return dedicated;
+  if (!isBuiltinOnlySpaces(state.spaces)) return Number(state.updatedAt || 0);
+  return 0;
+}
 function loadLocalState() {
   try { completedIds = new Set(JSON.parse(localStorage.getItem('completedEventIds') || '[]')); } catch { completedIds = new Set(); }
   try { spaces = JSON.parse(localStorage.getItem('archSpaces') || 'null') || DEFAULT_SPACES.slice(); } catch { spaces = DEFAULT_SPACES.slice(); }
   try { inbox = JSON.parse(localStorage.getItem('archInbox') || '[]'); } catch { inbox = []; }
   try { notes = JSON.parse(localStorage.getItem('archNotes') || '[]'); } catch { notes = []; }
   try { eventMeta = JSON.parse(localStorage.getItem('archEventMeta') || '{}'); } catch { eventMeta = {}; }
+  try { deletedSpaceIds = JSON.parse(localStorage.getItem('archDeletedSpaces') || '{}') || {}; } catch { deletedSpaceIds = {}; }
   localStateUpdatedAt = Number(localStorage.getItem('archStateUpdatedAt') || 0) || 0;
+  spacesUpdatedAt = Number(localStorage.getItem('archSpacesUpdatedAt') || 0) || 0;
 }
 function writeLocalCache() {
   localStorage.setItem('completedEventIds', JSON.stringify([...completedIds]));
@@ -547,10 +571,13 @@ function writeLocalCache() {
   localStorage.setItem('archInbox', JSON.stringify(inbox));
   localStorage.setItem('archNotes', JSON.stringify(notes));
   localStorage.setItem('archEventMeta', JSON.stringify(eventMeta));
+  localStorage.setItem('archDeletedSpaces', JSON.stringify(deletedSpaceIds));
   localStorage.setItem('archStateUpdatedAt', String(localStateUpdatedAt));
+  localStorage.setItem('archSpacesUpdatedAt', String(spacesUpdatedAt));
 }
-function persistLocal() {
+function persistLocal(opts = {}) {
   localStateUpdatedAt = Date.now();
+  if (opts.spaces) spacesUpdatedAt = localStateUpdatedAt;
   writeLocalCache();
   scheduleCloudSave();
 }
@@ -563,6 +590,8 @@ function snapshotState() {
     spaces, inbox, notes, eventMeta,
     completedIds: [...completedIds],
     updatedAt: localStateUpdatedAt,
+    spacesUpdatedAt,
+    deletedSpaceIds,
   };
 }
 function mergeById(preferred, fallback) {
@@ -571,47 +600,158 @@ function mergeById(preferred, fallback) {
   (preferred || []).forEach(item => { if (item?.id) map.set(item.id, item); });
   return [...map.values()];
 }
-function applyCloudState(cloud) {
-  const cloudUpdated = Number(cloud.updatedAt || 0);
-  const cloudNewer = cloudUpdated >= localStateUpdatedAt;
-  const preferredInbox = cloudNewer ? cloud.inbox : inbox;
-  const fallbackInbox = cloudNewer ? inbox : cloud.inbox;
-  inbox = mergeById(preferredInbox, fallbackInbox);
-  notes = mergeById(cloudNewer ? cloud.notes : notes, cloudNewer ? notes : cloud.notes);
-  if (Array.isArray(cloud.spaces) && cloud.spaces.length) {
-    spaces = cloudNewer ? cloud.spaces : (spaces.length ? spaces : cloud.spaces);
+function mergeSpaceState(local, cloud) {
+  const localList = Array.isArray(local.spaces) ? local.spaces : [];
+  const cloudList = Array.isArray(cloud.spaces) ? cloud.spaces : [];
+  const localAt = spacesStamp(local);
+  const cloudAt = spacesStamp(cloud);
+  const deleted = { ...(cloud.deletedSpaceIds || {}), ...(local.deletedSpaceIds || {}) };
+  const localBuiltin = isBuiltinOnlySpaces(localList);
+  const cloudBuiltin = isBuiltinOnlySpaces(cloudList);
+  const map = new Map();
+  const put = (list, listAt) => {
+    (list || []).forEach(s => {
+      if (!s?.id || deleted[s.id]) return;
+      const nextAt = Number(s.updatedAt || listAt || 0);
+      const prev = map.get(s.id);
+      if (!prev || nextAt >= Number(prev.updatedAt || 0)) {
+        map.set(s.id, { id: s.id, name: s.name, color: s.color, updatedAt: nextAt || undefined });
+      }
+    });
+  };
+  if (localBuiltin && !cloudBuiltin && cloudList.length && !(localAt > cloudAt && Object.keys(local.deletedSpaceIds || {}).length)) {
+    put(cloudList, cloudAt);
+  } else if (cloudBuiltin && !localBuiltin && localList.length && !(cloudAt > localAt && Object.keys(cloud.deletedSpaceIds || {}).length)) {
+    put(localList, localAt);
+  } else {
+    put(cloudList, cloudAt);
+    put(localList, localAt);
   }
-  eventMeta = cloudNewer
-    ? { ...(cloud.eventMeta || {}), ...eventMeta, ...(cloud.eventMeta || {}) }
-    : { ...(cloud.eventMeta || {}), ...eventMeta };
-  (cloud.completedIds || []).forEach(id => completedIds.add(id));
-  if (cloudNewer) localStateUpdatedAt = Math.max(localStateUpdatedAt, cloudUpdated);
-  writeLocalCache();
+  const items = [...map.values()].map(s => {
+    const row = { id: s.id, name: s.name, color: s.color };
+    if (s.updatedAt) row.updatedAt = s.updatedAt;
+    return row;
+  });
+  return {
+    spaces: items,
+    spacesUpdatedAt: Math.max(localAt, cloudAt, ...items.map(s => Number(s.updatedAt || 0)), 0),
+    deletedSpaceIds: deleted,
+  };
+}
+function mergeAppState(local, cloud) {
+  const cloudAt = Number(cloud.updatedAt || 0);
+  const localAt = Number(local.updatedAt || 0);
+  const cloudNewer = cloudAt >= localAt;
+  return {
+    ...mergeSpaceState(local, cloud),
+    inbox: mergeById(cloudNewer ? cloud.inbox : local.inbox, cloudNewer ? local.inbox : cloud.inbox),
+    notes: mergeById(cloudNewer ? cloud.notes : local.notes, cloudNewer ? local.notes : cloud.notes),
+    eventMeta: cloudNewer
+      ? { ...(local.eventMeta || {}), ...(cloud.eventMeta || {}) }
+      : { ...(cloud.eventMeta || {}), ...(local.eventMeta || {}) },
+    completedIds: [...new Set([...(cloud.completedIds || []), ...(local.completedIds || [])])],
+    updatedAt: Math.max(localAt, cloudAt),
+  };
+}
+function applyMergedState(merged) {
+  spaces = merged.spaces || [];
+  inbox = merged.inbox || inbox;
+  notes = merged.notes || notes;
+  eventMeta = merged.eventMeta || eventMeta;
+  completedIds = new Set(merged.completedIds || [...completedIds]);
+  localStateUpdatedAt = Number(merged.updatedAt || localStateUpdatedAt || 0);
+  spacesUpdatedAt = Number(merged.spacesUpdatedAt || spacesUpdatedAt || 0);
+  deletedSpaceIds = merged.deletedSpaceIds || deletedSpaceIds;
+  if (!spaces.some(s => s.id === selectedSpaceId)) selectedSpaceId = spaces[0]?.id || 'personal';
+  if (activeSpaceId && !spaces.some(s => s.id === activeSpaceId)) activeSpaceId = null;
+}
+async function fetchCloudState() {
+  const res = await fetch(`${_sbUrl}/rest/v1/settings?key=eq.app_state&select=value`, { headers: _sbHeaders() });
+  if (!res.ok) throw new Error(`settings ${res.status}`);
+  const rows = await res.json();
+  return rows.length ? (parseSetting(rows[0].value) || {}) : null;
+}
+async function writeCloudState(state) {
+  const res = await fetch(`${_sbUrl}/rest/v1/settings`, {
+    method: 'POST',
+    headers: { ..._sbHeaders(), Prefer: 'resolution=merge-duplicates,return=minimal' },
+    body: JSON.stringify({ key: 'app_state', value: JSON.stringify(state) }),
+  });
+  supabaseHasSettings = res.ok;
+  return res.ok;
+}
+async function persistCloud() {
+  if (!_sbUrl || !_sbKey || supabaseHasSettings === false) return;
+  if (cloudSyncBusy) { scheduleCloudSave(); return; }
+  cloudSyncBusy = true;
+  try {
+    const cloud = (await fetchCloudState()) || {};
+    supabaseHasSettings = true;
+    const merged = mergeAppState(snapshotState(), cloud);
+    applyMergedState(merged);
+    writeLocalCache();
+    await writeCloudState(merged);
+  } catch {
+    supabaseHasSettings = false;
+  } finally {
+    cloudSyncBusy = false;
+  }
+}
+async function pullCloudState() {
+  if (!_sbUrl || !_sbKey || supabaseHasSettings === false || cloudSyncBusy) return;
+  if (document.activeElement && document.getElementById('spaceSettings')?.contains(document.activeElement)) return;
+  cloudSyncBusy = true;
+  try {
+    const cloud = await fetchCloudState();
+    supabaseHasSettings = true;
+    if (!cloud) {
+      cloudSyncBusy = false;
+      await persistCloud();
+      return;
+    }
+    const before = JSON.stringify(spaces);
+    const merged = mergeAppState(snapshotState(), cloud);
+    applyMergedState(merged);
+    writeLocalCache();
+    if (before !== JSON.stringify(spaces)) {
+      renderSpaces();
+      renderSpacePicker();
+      renderAll();
+    }
+  } catch {
+    supabaseHasSettings = false;
+  } finally {
+    cloudSyncBusy = false;
+  }
 }
 async function loadCloudState() {
   if (!_sbUrl || !_sbKey) return;
   try {
-    const res = await fetch(`${_sbUrl}/rest/v1/settings?key=eq.app_state&select=value`, { headers: _sbHeaders() });
-    if (!res.ok) { supabaseHasSettings = false; return; }
+    const cloud = await fetchCloudState();
     supabaseHasSettings = true;
-    const rows = await res.json();
-    if (!rows.length) { await persistCloud(); return; }
-    const cloud = JSON.parse(rows[0].value);
-    applyCloudState(cloud);
-    await persistCloud();
+    if (!cloud) { await writeCloudState(snapshotState()); return; }
+    const merged = mergeAppState(snapshotState(), cloud);
+    applyMergedState(merged);
+    writeLocalCache();
+    await writeCloudState(merged);
   } catch {
     supabaseHasSettings = false;
   }
 }
-async function persistCloud() {
-  if (!_sbUrl || !_sbKey || supabaseHasSettings === false) return;
-  const body = JSON.stringify({ key: 'app_state', value: JSON.stringify(snapshotState()) });
-  const res = await fetch(`${_sbUrl}/rest/v1/settings`, {
-    method: 'POST',
-    headers: { ..._sbHeaders(), Prefer: 'resolution=merge-duplicates,return=minimal' },
-    body,
+function startCloudSync() {
+  if (cloudPullTimer) clearInterval(cloudPullTimer);
+  cloudPullTimer = setInterval(() => { pullCloudState().catch(() => {}); }, 8000);
+  if (cloudSyncBound) return;
+  cloudSyncBound = true;
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') pullCloudState().catch(() => {});
   });
-  supabaseHasSettings = res.ok;
+  window.addEventListener('focus', () => { pullCloudState().catch(() => {}); });
+}
+async function persistSpacesNow() {
+  persistLocal({ spaces: true });
+  clearTimeout(cloudSaveTimer);
+  await persistCloud();
 }
 function spaceOf(id) { return spaces.find(s => s.id === id) || spaces[0] || DEFAULT_SPACES[1]; }
 function itemSpace(e) { return spaceOf((e && (e.spaceId || eventMeta[e.id]?.spaceId)) || 'personal'); }
@@ -727,6 +867,7 @@ async function loadEvents() {
     events = (await res.json()).map(_toFront);
     events.forEach(e => { if (e.completed) completedIds.add(e.id); });
     await loadCloudState();
+    startCloudSync();
     setSaveStatus('ok', `${events.length}개 일정 · 동기화됨`);
     renderAll();
     startAlarmChecker();
@@ -835,17 +976,27 @@ function renderSpaces() {
   el.innerHTML = `<button class="space-dot ${activeSpaceId?'' :'active'}" style="--c:#c9c3b8;background:#c9c3b8" title="전체" onclick="filterSpace(null)"></button>` +
     spaces.map(s => `<button class="space-dot ${activeSpaceId===s.id?'active':''}" style="--c:${s.color};background:${s.color}" title="${escapeHtml(s.name)}" onclick="filterSpace('${escapeInlineJs(s.id)}')"></button>`).join('');
   const settings = document.getElementById('spaceSettings');
-  if (settings) settings.innerHTML = spaces.map(s => `<div style="display:flex;align-items:center;gap:8px;margin-bottom:6px"><span class="chip" style="--c:${s.color};width:10px;height:10px"></span><span style="flex:1">${escapeHtml(s.name)}</span><button class="ghost" onclick="removeSpace('${escapeInlineJs(s.id)}')">삭제</button></div>`).join('') || '<div class="muted">스페이스가 없습니다</div>';
+  if (settings) settings.innerHTML = spaces.map(s => `<div style="display:flex;align-items:center;gap:8px;margin-bottom:6px"><input type="color" value="${escapeHtml(s.color)}" onchange="updateSpace('${escapeInlineJs(s.id)}',{color:this.value})" title="색상" style="width:32px;height:28px;padding:0;border:none;background:transparent;cursor:pointer"><input class="fi" value="${escapeHtml(s.name)}" onchange="updateSpace('${escapeInlineJs(s.id)}',{name:this.value.trim()})" style="flex:1;margin:0"><button class="ghost" onclick="removeSpace('${escapeInlineJs(s.id)}')">삭제</button></div>`).join('') || '<div class="muted">스페이스가 없습니다</div>';
 }
 function filterSpace(id) { activeSpaceId = id; renderSpaces(); renderAll(); }
 function addSpace() {
   const name = (document.getElementById('newSpaceName').value||'').trim();
   if (!name) return showToast('이름을 입력하세요');
-  spaces.push({ id: uid(), name, color: document.getElementById('newSpaceColor').value });
-  document.getElementById('newSpaceName').value=''; persistLocal(); renderSpaces(); renderSpacePicker();
+  const now = Date.now();
+  spaces.push({ id: uid(), name, color: document.getElementById('newSpaceColor').value, updatedAt: now });
+  document.getElementById('newSpaceName').value='';
+  persistSpacesNow(); renderSpaces(); renderSpacePicker();
+}
+function updateSpace(id, patch) {
+  if (patch.name !== undefined && !patch.name) return showToast('이름을 입력하세요');
+  const now = Date.now();
+  spaces = spaces.map(s => s.id === id ? { ...s, ...patch, updatedAt: now } : s);
+  persistSpacesNow(); renderSpaces(); renderSpacePicker(); renderAll();
 }
 function removeSpace(id) {
-  spaces = spaces.filter(s => s.id !== id); persistLocal(); renderSpaces(); renderSpacePicker(); renderAll();
+  deletedSpaceIds = { ...deletedSpaceIds, [id]: Date.now() };
+  spaces = spaces.filter(s => s.id !== id);
+  persistSpacesNow(); renderSpaces(); renderSpacePicker(); renderAll();
 }
 function renderSpacePicker() {
   const el = document.getElementById('spacePicker');
