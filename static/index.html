@@ -490,6 +490,8 @@ let supabaseHasSettings = null;
 let localStateUpdatedAt = 0;
 let spacesUpdatedAt = 0;
 let eventMetaUpdatedAt = 0;
+let inboxUpdatedAt = 0;
+let notesUpdatedAt = 0;
 let deletedSpaceIds = {};
 let cloudSaveTimer = null;
 let cloudSyncBusy = false;
@@ -554,6 +556,8 @@ function loadLocalState() {
   localStateUpdatedAt = Number(localStorage.getItem('archStateUpdatedAt') || 0) || 0;
   spacesUpdatedAt = Number(localStorage.getItem('archSpacesUpdatedAt') || 0) || 0;
   eventMetaUpdatedAt = Number(localStorage.getItem('archEventMetaUpdatedAt') || 0) || 0;
+  inboxUpdatedAt = Number(localStorage.getItem('archInboxUpdatedAt') || 0) || 0;
+  notesUpdatedAt = Number(localStorage.getItem('archNotesUpdatedAt') || 0) || 0;
 }
 function writeLocalCache() {
   localStorage.setItem('completedEventIds', JSON.stringify([...completedIds]));
@@ -565,6 +569,8 @@ function writeLocalCache() {
   localStorage.setItem('archStateUpdatedAt', String(localStateUpdatedAt));
   localStorage.setItem('archSpacesUpdatedAt', String(spacesUpdatedAt));
   localStorage.setItem('archEventMetaUpdatedAt', String(eventMetaUpdatedAt));
+  localStorage.setItem('archInboxUpdatedAt', String(inboxUpdatedAt));
+  localStorage.setItem('archNotesUpdatedAt', String(notesUpdatedAt));
 }
 function persistLocal() {
   localStateUpdatedAt = Date.now();
@@ -582,6 +588,8 @@ function snapshotState() {
     updatedAt: localStateUpdatedAt,
     spacesUpdatedAt,
     eventMetaUpdatedAt,
+    inboxUpdatedAt,
+    notesUpdatedAt,
     deletedSpaceIds,
   };
 }
@@ -622,22 +630,21 @@ function mergeById(preferred, fallback) {
 function mergeAppState(local, cloud) {
   const cloudAt = Number(cloud.updatedAt || 0);
   const localAt = Number(local.updatedAt || 0);
-  const cloudNewer = cloudAt >= localAt;
   return {
     spaces: local.spaces,
     spacesUpdatedAt: local.spacesUpdatedAt,
     deletedSpaceIds: local.deletedSpaceIds,
     eventMeta: local.eventMeta,
     eventMetaUpdatedAt: local.eventMetaUpdatedAt,
-    inbox: mergeById(cloudNewer ? cloud.inbox : local.inbox, cloudNewer ? local.inbox : cloud.inbox),
-    notes: mergeById(cloudNewer ? cloud.notes : local.notes, cloudNewer ? local.notes : cloud.notes),
+    inbox: local.inbox,
+    notes: local.notes,
+    inboxUpdatedAt: local.inboxUpdatedAt,
+    notesUpdatedAt: local.notesUpdatedAt,
     completedIds: [...new Set([...(cloud.completedIds || []), ...(local.completedIds || [])])],
     updatedAt: Math.max(localAt, cloudAt),
   };
 }
 function applyMergedState(merged) {
-  inbox = merged.inbox || inbox;
-  notes = merged.notes || notes;
   completedIds = new Set(merged.completedIds || [...completedIds]);
   localStateUpdatedAt = Number(merged.updatedAt || localStateUpdatedAt || 0);
 }
@@ -727,6 +734,7 @@ async function pullCloudState() {
   try {
     const spacesChanged = await loadSpacesFromCloud();
     const metaChanged = await loadEventMetaFromCloud();
+    const listsChanged = await loadInboxNotesFromCloud();
     const cloud = await fetchCloudState();
     supabaseHasSettings = true;
     if (cloud) {
@@ -734,7 +742,7 @@ async function pullCloudState() {
       applyMergedState(merged);
       writeLocalCache();
     }
-    if (spacesChanged || metaChanged) {
+    if (spacesChanged || metaChanged || listsChanged) {
       renderSpaces();
       renderSpacePicker();
       renderAll();
@@ -759,6 +767,7 @@ async function loadCloudState() {
     }
     await loadSpacesFromCloud();
     await loadEventMetaFromCloud();
+    await loadInboxNotesFromCloud();
   } catch {
     supabaseHasSettings = false;
   }
@@ -782,6 +791,64 @@ async function persistSpacesNow() {
     supabaseHasSettings = true;
   } catch (e) {
     showToast('스페이스 저장에 실패했습니다. 네트워크 후 다시 시도하세요', 5000);
+  }
+}
+function listPayload(items, updatedAt) {
+  return { items: items || [], updatedAt: Number(updatedAt || 0) };
+}
+async function resolveNamedList(key, localItems, localAt, fallbackField) {
+  let remote = await fetchSetting(key);
+  if (!remote || !Array.isArray(remote.items)) {
+    const app = await fetchSetting('app_state');
+    if (app && Array.isArray(app[fallbackField])) {
+      remote = { items: app[fallbackField], updatedAt: Number(app.updatedAt || 0) };
+    }
+  }
+  const remoteItems = Array.isArray(remote?.items) ? remote.items : null;
+  const remoteAt = Number(remote?.updatedAt || 0);
+  const local = localItems || [];
+  if (remoteItems && remoteAt > localAt && !(localAt === 0 && local.length)) {
+    return { items: remoteItems, updatedAt: remoteAt, changed: true, push: false };
+  }
+  if (!remoteItems || localAt > remoteAt || (localAt === 0 && local.length)) {
+    return { items: local, updatedAt: localAt || Date.now(), changed: false, push: true };
+  }
+  return { items: local, updatedAt: localAt, changed: false, push: false };
+}
+async function loadInboxNotesFromCloud() {
+  if (!_sbUrl || !_sbKey) return false;
+  const inboxRes = await resolveNamedList('app_inbox', inbox, Number(inboxUpdatedAt || 0), 'inbox');
+  const notesRes = await resolveNamedList('app_notes', notes, Number(notesUpdatedAt || 0), 'notes');
+  let changed = false;
+  if (inboxRes.changed) { inbox = inboxRes.items; inboxUpdatedAt = inboxRes.updatedAt; changed = true; }
+  if (notesRes.changed) { notes = notesRes.items; notesUpdatedAt = notesRes.updatedAt; changed = true; }
+  if (changed) writeLocalCache();
+  if (inboxRes.push) await upsertSetting('app_inbox', listPayload(inbox, inboxUpdatedAt || inboxRes.updatedAt));
+  if (notesRes.push) await upsertSetting('app_notes', listPayload(notes, notesUpdatedAt || notesRes.updatedAt));
+  if (inboxRes.push && !inboxUpdatedAt) { inboxUpdatedAt = inboxRes.updatedAt; writeLocalCache(); }
+  if (notesRes.push && !notesUpdatedAt) { notesUpdatedAt = notesRes.updatedAt; writeLocalCache(); }
+  return changed;
+}
+async function persistInboxNow() {
+  inboxUpdatedAt = Date.now();
+  writeLocalCache();
+  try {
+    const ok = await upsertSetting('app_inbox', listPayload(inbox, inboxUpdatedAt));
+    if (!ok) throw new Error('inbox upsert failed');
+    supabaseHasSettings = true;
+  } catch {
+    showToast('Inbox 저장에 실패했습니다. 네트워크 후 다시 시도하세요', 5000);
+  }
+}
+async function persistNotesNow() {
+  notesUpdatedAt = Date.now();
+  writeLocalCache();
+  try {
+    const ok = await upsertSetting('app_notes', listPayload(notes, notesUpdatedAt));
+    if (!ok) throw new Error('notes upsert failed');
+    supabaseHasSettings = true;
+  } catch {
+    showToast('Notes 저장에 실패했습니다. 네트워크 후 다시 시도하세요', 5000);
   }
 }
 function eventMetaPayload() {
@@ -1131,15 +1198,17 @@ function onCaptureKey(e) {
   e.preventDefault();
   if (panelMode === 'notes') {
     notes.unshift({ id: uid(), title, body: '', spaceId: selectedSpaceId, createdAt: Date.now() });
+    persistNotesNow();
   } else {
     const parsed = nlParse(title);
     if (parsed.time || /오늘|내일|모레|요일/.test(title)) {
       saveQuickBlock(parsed);
     } else {
       inbox.unshift({ id: uid(), title, spaceId: activeSpaceId || selectedSpaceId, completed: false, createdAt: Date.now() });
+      persistInboxNow();
     }
   }
-  e.target.value = ''; persistLocal(); renderAll();
+  e.target.value = ''; renderAll();
 }
 async function saveQuickBlock(parsed) {
   try {
@@ -1165,8 +1234,8 @@ function renderPanel() {
   zero.style.display = 'none';
   if (panelMode === 'notes') {
     const rows = notes.filter(n => !activeSpaceId || n.spaceId===activeSpaceId);
-    list.innerHTML = `<div class="capture"><input placeholder="노트 제목 후 Enter" onkeydown="if(event.key==='Enter'){const t=this.value.trim();if(!t)return;notes.unshift({id:uid(),title:t,body:'',spaceId:selectedSpaceId,createdAt:Date.now()});this.value='';persistLocal();renderPanel();}"></div>` +
-      (rows.map(n => `<div class="task" style="cursor:default"><div class="task-body"><div class="task-title">${escapeHtml(n.title)}</div><div class="task-meta"><span class="chip" style="--c:${spaceOf(n.spaceId).color}"></span>${escapeHtml(spaceOf(n.spaceId).name)}</div></div><button class="task-del" onclick="notes=notes.filter(x=>x.id!=='${escapeInlineJs(n.id)}');persistLocal();renderPanel()">✕</button></div>`).join('') || '<div class="empty">남겨 두고 싶은 생각과 링크를 적어두세요.</div>');
+    list.innerHTML = `<div class="capture"><input placeholder="노트 제목 후 Enter" onkeydown="if(event.key==='Enter'){const t=this.value.trim();if(!t)return;addNoteItem(t);this.value='';}"></div>` +
+      (rows.map(n => `<div class="task" style="cursor:default"><div class="task-body"><div class="task-title">${escapeHtml(n.title)}</div><div class="task-meta"><span class="chip" style="--c:${spaceOf(n.spaceId).color}"></span>${escapeHtml(spaceOf(n.spaceId).name)}</div></div><button class="task-del" onclick="removeNoteItem('${escapeInlineJs(n.id)}')">✕</button></div>`).join('') || '<div class="empty">남겨 두고 싶은 생각과 링크를 적어두세요.</div>');
     return;
   }
   const rows = inbox.filter(i => !activeSpaceId || i.spaceId===activeSpaceId);
@@ -1177,7 +1246,7 @@ function inboxHtml(i) {
   return `<div class="task ${i.completed?'completed':''}" draggable="true" ondragstart="onInboxDrag(event,'${escapeInlineJs(i.id)}')">
     <input class="task-check" type="checkbox" ${i.completed?'checked':''} onclick="event.stopPropagation()" onchange="toggleInbox('${escapeInlineJs(i.id)}', this.checked)">
     <div class="task-body"><div class="task-title">${escapeHtml(i.title)}</div><div class="task-meta"><span class="chip" style="--c:${s.color}"></span>${escapeHtml(s.name)} · 드래그해서 시간 붙이기</div></div>
-    <button class="task-del" onclick="inbox=inbox.filter(x=>x.id!=='${escapeInlineJs(i.id)}');persistLocal();renderAll()">✕</button>
+    <button class="task-del" onclick="removeInboxItem('${escapeInlineJs(i.id)}')">✕</button>
   </div>`;
 }
 function taskHtml(e) {
@@ -1187,10 +1256,27 @@ function taskHtml(e) {
     <div class="task-body"><div class="task-title">${escapeHtml(e.title)}</div><div class="task-meta"><span class="chip" style="--c:${s.color}"></span>${e.time ? escapeHtml(e.time)+(e.endTime?'–'+escapeHtml(e.endTime):'') : '종일'}</div></div>
   </div>`;
 }
+function addNoteItem(title) {
+  const name = (title || '').trim();
+  if (!name) return;
+  notes.unshift({ id: uid(), title: name, body: '', spaceId: selectedSpaceId, createdAt: Date.now() });
+  persistNotesNow();
+  renderPanel();
+}
+function removeNoteItem(id) {
+  notes = notes.filter(x => x.id !== id);
+  persistNotesNow();
+  renderPanel();
+}
+function removeInboxItem(id) {
+  inbox = inbox.filter(x => x.id !== id);
+  persistInboxNow();
+  renderAll();
+}
 function toggleInbox(id, checked) {
   const item = inbox.find(i => i.id === id);
   if (item) item.completed = checked;
-  persistLocal(); renderAll();
+  persistInboxNow(); renderAll();
 }
 function onInboxDrag(e, id) { e.dataTransfer.setData('text/inbox-id', id); e.dataTransfer.effectAllowed = 'move'; }
 
@@ -1341,7 +1427,7 @@ async function dropInbox(e, dateStr, timeStr) {
   try {
     await apiCreate({ id: uid(), title: item.title, date: dateStr, time: timeStr, endTime: timeStr ? fmtTime(Math.floor(endMin/60)%24, endMin%60) : null, location:null, note:null, priority:'mid', spaceId: item.spaceId, completed: !!item.completed });
     inbox = inbox.filter(i => i.id !== inboxId);
-    persistLocal(); renderAll(); showToast('시간에 블록을 붙였습니다');
+    persistInboxNow(); renderAll(); showToast('시간에 블록을 붙였습니다');
   } catch(err) { showToast('저장 실패: '+err.message); }
 }
 
