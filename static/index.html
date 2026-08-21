@@ -489,6 +489,7 @@ let supabaseHasCompleted = false;
 let supabaseHasSettings = null;
 let localStateUpdatedAt = 0;
 let spacesUpdatedAt = 0;
+let eventMetaUpdatedAt = 0;
 let deletedSpaceIds = {};
 let cloudSaveTimer = null;
 let cloudSyncBusy = false;
@@ -552,6 +553,7 @@ function loadLocalState() {
   try { deletedSpaceIds = JSON.parse(localStorage.getItem('archDeletedSpaces') || '{}') || {}; } catch { deletedSpaceIds = {}; }
   localStateUpdatedAt = Number(localStorage.getItem('archStateUpdatedAt') || 0) || 0;
   spacesUpdatedAt = Number(localStorage.getItem('archSpacesUpdatedAt') || 0) || 0;
+  eventMetaUpdatedAt = Number(localStorage.getItem('archEventMetaUpdatedAt') || 0) || 0;
 }
 function writeLocalCache() {
   localStorage.setItem('completedEventIds', JSON.stringify([...completedIds]));
@@ -562,6 +564,7 @@ function writeLocalCache() {
   localStorage.setItem('archDeletedSpaces', JSON.stringify(deletedSpaceIds));
   localStorage.setItem('archStateUpdatedAt', String(localStateUpdatedAt));
   localStorage.setItem('archSpacesUpdatedAt', String(spacesUpdatedAt));
+  localStorage.setItem('archEventMetaUpdatedAt', String(eventMetaUpdatedAt));
 }
 function persistLocal() {
   localStateUpdatedAt = Date.now();
@@ -578,6 +581,7 @@ function snapshotState() {
     completedIds: [...completedIds],
     updatedAt: localStateUpdatedAt,
     spacesUpdatedAt,
+    eventMetaUpdatedAt,
     deletedSpaceIds,
   };
 }
@@ -623,11 +627,10 @@ function mergeAppState(local, cloud) {
     spaces: local.spaces,
     spacesUpdatedAt: local.spacesUpdatedAt,
     deletedSpaceIds: local.deletedSpaceIds,
+    eventMeta: local.eventMeta,
+    eventMetaUpdatedAt: local.eventMetaUpdatedAt,
     inbox: mergeById(cloudNewer ? cloud.inbox : local.inbox, cloudNewer ? local.inbox : cloud.inbox),
     notes: mergeById(cloudNewer ? cloud.notes : local.notes, cloudNewer ? local.notes : cloud.notes),
-    eventMeta: cloudNewer
-      ? { ...(local.eventMeta || {}), ...(cloud.eventMeta || {}) }
-      : { ...(cloud.eventMeta || {}), ...(local.eventMeta || {}) },
     completedIds: [...new Set([...(cloud.completedIds || []), ...(local.completedIds || [])])],
     updatedAt: Math.max(localAt, cloudAt),
   };
@@ -635,7 +638,6 @@ function mergeAppState(local, cloud) {
 function applyMergedState(merged) {
   inbox = merged.inbox || inbox;
   notes = merged.notes || notes;
-  eventMeta = merged.eventMeta || eventMeta;
   completedIds = new Set(merged.completedIds || [...completedIds]);
   localStateUpdatedAt = Number(merged.updatedAt || localStateUpdatedAt || 0);
 }
@@ -724,6 +726,7 @@ async function pullCloudState() {
   cloudSyncBusy = true;
   try {
     const spacesChanged = await loadSpacesFromCloud();
+    const metaChanged = await loadEventMetaFromCloud();
     const cloud = await fetchCloudState();
     supabaseHasSettings = true;
     if (cloud) {
@@ -731,7 +734,7 @@ async function pullCloudState() {
       applyMergedState(merged);
       writeLocalCache();
     }
-    if (spacesChanged) {
+    if (spacesChanged || metaChanged) {
       renderSpaces();
       renderSpacePicker();
       renderAll();
@@ -755,6 +758,7 @@ async function loadCloudState() {
       await writeCloudState(merged);
     }
     await loadSpacesFromCloud();
+    await loadEventMetaFromCloud();
   } catch {
     supabaseHasSettings = false;
   }
@@ -780,12 +784,74 @@ async function persistSpacesNow() {
     showToast('스페이스 저장에 실패했습니다. 네트워크 후 다시 시도하세요', 5000);
   }
 }
+function eventMetaPayload() {
+  return { items: eventMeta || {}, updatedAt: Number(eventMetaUpdatedAt || 0) };
+}
+function mergeEventMetaMaps(localItems, remoteItems) {
+  const local = localItems || {};
+  const remote = remoteItems || {};
+  const ids = new Set([...Object.keys(local), ...Object.keys(remote)]);
+  const items = {};
+  ids.forEach(id => {
+    const l = local[id];
+    const r = remote[id];
+    if (!l) items[id] = r;
+    else if (!r) items[id] = l;
+    else items[id] = Number(l.updatedAt || 0) >= Number(r.updatedAt || 0) ? l : r;
+  });
+  return items;
+}
+async function loadEventMetaFromCloud() {
+  if (!_sbUrl || !_sbKey) return false;
+  let remote = await fetchSetting('app_event_meta');
+  if (!remote || typeof remote !== 'object') remote = {};
+  if (!remote.items) {
+    const app = await fetchSetting('app_state');
+    if (app && app.eventMeta && typeof app.eventMeta === 'object') {
+      remote = { items: app.eventMeta, updatedAt: Number(app.eventMetaUpdatedAt || app.updatedAt || 0) };
+    }
+  }
+  const remoteItems = remote.items && typeof remote.items === 'object' ? remote.items : {};
+  const before = JSON.stringify(eventMeta);
+  eventMeta = mergeEventMetaMaps(eventMeta, remoteItems);
+  eventMetaUpdatedAt = Math.max(
+    Number(eventMetaUpdatedAt || 0),
+    Number(remote.updatedAt || 0),
+    ...Object.values(eventMeta).map(v => Number(v?.updatedAt || 0)),
+  );
+  writeLocalCache();
+  const localAt = Number(eventMetaUpdatedAt || 0);
+  const remoteAt = Number(remote.updatedAt || 0);
+  if (!remote.items || localAt > remoteAt) {
+    await upsertSetting('app_event_meta', eventMetaPayload());
+  }
+  return before !== JSON.stringify(eventMeta);
+}
+async function persistEventMetaNow() {
+  eventMetaUpdatedAt = Date.now();
+  writeLocalCache();
+  try {
+    const ok = await upsertSetting('app_event_meta', eventMetaPayload());
+    if (!ok) throw new Error('event meta upsert failed');
+    supabaseHasSettings = true;
+  } catch {}
+}
+function rememberEventSpace(id, spaceId) {
+  if (!id || !spaceId) return;
+  eventMeta[id] = { ...(eventMeta[id] || {}), spaceId, updatedAt: Date.now() };
+}
+function withSavedSpace(saved, spaceId) {
+  const row = saved && typeof saved === 'object' ? saved : {};
+  if (spaceId) row.spaceId = spaceId;
+  if (row.id) rememberEventSpace(row.id, row.spaceId || spaceId);
+  return row;
+}
 function spaceOf(id) { return spaces.find(s => s.id === id) || spaces[0] || DEFAULT_SPACES[1]; }
 function itemSpace(e) { return spaceOf((e && (e.spaceId || eventMeta[e.id]?.spaceId)) || 'personal'); }
 function isCompleted(e) { return !!(e && (completedIds.has(e.id) || e.completed)); }
 function allEvents() {
   return [...events, ...gcalEvents, ...icloudEvents].map(e => ({
-    ...e, spaceId: eventMeta[e.id]?.spaceId || e.spaceId || 'personal', completed: isCompleted(e),
+    ...e, spaceId: e.spaceId || eventMeta[e.id]?.spaceId || 'personal', completed: isCompleted(e),
   }));
 }
 function visibleEvents() {
@@ -915,8 +981,9 @@ async function apiCreate(event) {
     const saved = _toFront((await res.json())[0] || event);
     saved.spaceId = event.spaceId;
     events.push(saved);
-    if (event.spaceId) eventMeta[saved.id] = { ...(eventMeta[saved.id]||{}), spaceId: event.spaceId };
+    if (event.spaceId) eventMeta[saved.id] = { ...(eventMeta[saved.id]||{}), spaceId: event.spaceId, updatedAt: Date.now() };
     persistLocal();
+    persistEventMetaNow();
     setSaveStatus('ok', `${events.length}개 일정`);
     return saved;
   } catch(e) { setSaveStatus('error', '저장 실패'); throw e; }
@@ -930,8 +997,9 @@ async function apiUpdate(id, event) {
     const saved = _toFront((await res.json())[0] || event);
     const idx = events.findIndex(e => e.id === id);
     if (idx >= 0) events[idx] = saved;
-    if (event.spaceId) eventMeta[id] = { ...(eventMeta[id]||{}), spaceId: event.spaceId };
+    if (event.spaceId) eventMeta[id] = { ...(eventMeta[id]||{}), spaceId: event.spaceId, updatedAt: Date.now() };
     persistLocal();
+    persistEventMetaNow();
     setSaveStatus('ok', `${events.length}개 일정`);
     return saved;
   } catch(e) { setSaveStatus('error', '수정 실패'); throw e; }
@@ -1343,22 +1411,30 @@ async function saveEvent(){
       const gcalEv = gcalEvents.find(e => e.id === editingEventId);
       const res = await gcalFetch(`/api/gcal/events/${gcalEv.gcalId}`, { method:'PUT', body: JSON.stringify(evt) });
       if (!res.ok) throw new Error(`gcal update ${res.status}`);
-      const idx = gcalEvents.findIndex(e => e.id === editingEventId); if (idx>=0) gcalEvents[idx]=await res.json();
+      const idx = gcalEvents.findIndex(e => e.id === editingEventId);
+      const saved = withSavedSpace(await res.json(), evt.spaceId);
+      if (idx>=0) gcalEvents[idx]=saved;
+      await persistEventMetaNow();
     } else if (editingEventId && editingEventId.startsWith('icloud_')) {
       const icloudEv = icloudEvents.find(e => e.id === editingEventId);
       const res = await icloudFetch(`/api/icloud/events/${encodeURIComponent(icloudEv.icloudId)}`, { method:'PUT', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ ...evt, icloudResource: icloudEv.icloudResource, icloudEtag: icloudEv.icloudEtag }) });
       if (!res.ok) await throwICloudRequestError(res, 'iCloud 일정 수정 실패');
-      const idx = icloudEvents.findIndex(e => e.id === editingEventId); if (idx>=0) icloudEvents[idx]=await readICloudJson(res);
+      const idx = icloudEvents.findIndex(e => e.id === editingEventId);
+      const saved = withSavedSpace(await readICloudJson(res), evt.spaceId);
+      if (idx>=0) icloudEvents[idx]=saved;
+      await persistEventMetaNow();
     } else if (editingEventId) {
       await apiUpdate(editingEventId, evt);
     } else if ((document.getElementById('saveTarget')?.value || 'local') === 'gcal' && gcalAuthenticated) {
       const res = await gcalFetch('/api/gcal/events', { method:'POST', body: JSON.stringify(evt) });
       if (!res.ok) throw new Error(`gcal create ${res.status}`);
-      gcalEvents.push(await res.json());
+      gcalEvents.push(withSavedSpace(await res.json(), evt.spaceId));
+      await persistEventMetaNow();
     } else if ((document.getElementById('saveTarget')?.value || 'local') === 'icloud' && icloudConnected) {
       const res = await icloudFetch('/api/icloud/events', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(evt) });
       if (!res.ok) throw new Error(`icloud create ${res.status}`);
-      icloudEvents.push(await res.json());
+      icloudEvents.push(withSavedSpace(await readICloudJson(res), evt.spaceId));
+      await persistEventMetaNow();
     } else {
       await apiCreate(evt);
     }
@@ -1403,11 +1479,13 @@ async function deleteCurrentEvent(){
       const res = await gcalFetch(`/api/gcal/events/${gcalEv.gcalId}`, { method:'DELETE' });
       if (!res.ok) throw new Error(`gcal delete ${res.status}`);
       gcalEvents = gcalEvents.filter(e => e.id !== currentEventId);
+      delete eventMeta[currentEventId]; persistEventMetaNow();
     } else if (currentEventId.startsWith('icloud_')) {
       const icloudEv = icloudEvents.find(e => e.id === currentEventId);
       const res = await icloudFetch(`/api/icloud/events/${encodeURIComponent(icloudEv.icloudId)}`, { method:'DELETE', body: JSON.stringify({ icloudResource: icloudEv.icloudResource, icloudEtag: icloudEv.icloudEtag }) });
       if (!res.ok) await throwICloudRequestError(res, 'iCloud 일정 삭제 실패');
       icloudEvents = icloudEvents.filter(e => e.id !== currentEventId);
+      delete eventMeta[currentEventId]; persistEventMetaNow();
     } else await apiDelete(currentEventId);
     closeModal('detailModal'); renderAll(); showToast('삭제했습니다');
   } catch(e){ showToast('삭제 실패: '+e.message); }
@@ -1441,7 +1519,11 @@ async function loadGCalEvents() {
     const r = await gcalFetch('/api/gcal/events');
     if (r.status === 401) { gcalAuthenticated=false; updateGCalUI(); return; }
     if (!r.ok) throw new Error('gcal fetch failed');
-    gcalEvents = await r.json(); updateGCalUI(); renderAll();
+    gcalEvents = await r.json();
+    gcalEvents.forEach(e => {
+      if (e.spaceId && !eventMeta[e.id]?.spaceId) eventMeta[e.id] = { ...(eventMeta[e.id]||{}), spaceId: e.spaceId, updatedAt: 1 };
+    });
+    updateGCalUI(); renderAll();
   } catch { showToast('Google 캘린더를 불러오지 못했습니다'); }
 }
 function updateGCalUI() {
@@ -1512,6 +1594,9 @@ async function loadICloudEvents() {
     const r = await icloudFetch('/api/icloud/events'); const data = await readICloudJson(r);
     if (!r.ok) throw new Error(data.error || 'icloud fetch failed');
     icloudEvents = data;
+    icloudEvents.forEach(e => {
+      if (e.spaceId && !eventMeta[e.id]?.spaceId) eventMeta[e.id] = { ...(eventMeta[e.id]||{}), spaceId: e.spaceId, updatedAt: 1 };
+    });
     const c=document.getElementById('icloudEventCount'); if (c) c.textContent = icloudEvents.length;
     renderAll();
   } catch { showToast('iCloud 캘린더를 불러오지 못했습니다'); }

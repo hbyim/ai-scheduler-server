@@ -125,6 +125,7 @@ function gcalToApp(ev) {
     note: ev.description || null,
     priority: 'mid',
     source: 'gcal',
+    spaceId: ev.extendedProperties?.private?.spaceId || null,
   };
 }
 
@@ -152,13 +153,17 @@ function appToGcal(data) {
     next.setDate(next.getDate() + 1);
     end = { date: `${next.getFullYear()}-${pad(next.getMonth() + 1)}-${pad(next.getDate())}` };
   }
-  return {
+  const body = {
     summary: data.title || '',
     location: data.location || '',
     description: data.note || '',
     start,
     end,
   };
+  if (data.spaceId) {
+    body.extendedProperties = { private: { spaceId: String(data.spaceId) } };
+  }
+  return body;
 }
 
 async function readTokens() {

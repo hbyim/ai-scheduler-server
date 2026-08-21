@@ -287,6 +287,7 @@ function parseEvents(ics) {
         note: unescapeIcs(readIcsProperty(block, 'DESCRIPTION')?.value || '') || null,
         priority: 'mid',
         source: 'icloud',
+        spaceId: unescapeIcs(readIcsProperty(block, 'X-YIM-SPACE-ID')?.value || '') || null,
       };
     })
     .filter(Boolean);
@@ -326,6 +327,7 @@ function buildEditableEventLines(data, uid, sequence = 0) {
 
   if (data.location) lines.push(`LOCATION:${escapeIcs(data.location)}`);
   if (data.note) lines.push(`DESCRIPTION:${escapeIcs(data.note)}`);
+  if (data.spaceId) lines.push(`X-YIM-SPACE-ID:${escapeIcs(data.spaceId)}`);
 
   if (data.time) {
     const startMinutes = Number(data.time.slice(0, 2)) * 60 + Number(data.time.slice(3, 5));
@@ -367,6 +369,7 @@ function updateEventIcs(ics, data, uid) {
     'DTEND',
     'LAST-MODIFIED',
     'SEQUENCE',
+    'X-YIM-SPACE-ID',
   ]);
   let updated = false;
   const unfolded = unfoldIcs(ics);
