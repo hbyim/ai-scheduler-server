@@ -1010,7 +1010,7 @@ async function apiDelete(id) {
     const res = await fetch(`${_sbUrl}/rest/v1/events?id=eq.${id}`, { method:'DELETE', headers:_sbHeaders() });
     if (!res.ok) throw new Error(`Supabase ${res.status}`);
     events = events.filter(e => e.id !== id);
-    delete eventMeta[id]; persistLocal();
+    delete eventMeta[id]; persistLocal(); persistEventMetaNow();
     setSaveStatus('ok', `${events.length}개 일정`);
   } catch(e) { setSaveStatus('error', '삭제 실패'); throw e; }
 }
