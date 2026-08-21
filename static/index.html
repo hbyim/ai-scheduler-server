@@ -538,22 +538,10 @@ function gcalFetch(path, options = {}) {
   return fetch(target, { ...options, headers });
 }
 
-const DEFAULT_SPACE_IDS = new Set(DEFAULT_SPACES.map(s => s.id));
-
 function parseSetting(raw) {
   if (!raw) return null;
   if (typeof raw === 'object') return raw;
   try { return JSON.parse(raw); } catch { return null; }
-}
-function isBuiltinOnlySpaces(list) {
-  if (!Array.isArray(list) || !list.length) return true;
-  return list.every(s => DEFAULT_SPACE_IDS.has(s.id));
-}
-function spacesStamp(state = {}) {
-  const dedicated = Number(state.spacesUpdatedAt || 0);
-  if (dedicated) return dedicated;
-  if (!isBuiltinOnlySpaces(state.spaces)) return Number(state.updatedAt || 0);
-  return 0;
 }
 function loadLocalState() {
   try { completedIds = new Set(JSON.parse(localStorage.getItem('completedEventIds') || '[]')); } catch { completedIds = new Set(); }
@@ -575,9 +563,8 @@ function writeLocalCache() {
   localStorage.setItem('archStateUpdatedAt', String(localStateUpdatedAt));
   localStorage.setItem('archSpacesUpdatedAt', String(spacesUpdatedAt));
 }
-function persistLocal(opts = {}) {
+function persistLocal() {
   localStateUpdatedAt = Date.now();
-  if (opts.spaces) spacesUpdatedAt = localStateUpdatedAt;
   writeLocalCache();
   scheduleCloudSave();
 }
@@ -594,56 +581,48 @@ function snapshotState() {
     deletedSpaceIds,
   };
 }
+function spacePayload() {
+  return {
+    items: (spaces || []).map(s => ({
+      id: s.id,
+      name: s.name,
+      color: s.color,
+      updatedAt: Number(s.updatedAt || spacesUpdatedAt || 0) || undefined,
+    })),
+    updatedAt: Number(spacesUpdatedAt || 0),
+    deletedIds: deletedSpaceIds || {},
+  };
+}
+function ensureSelectedSpace() {
+  if (!spaces.some(s => s.id === selectedSpaceId)) selectedSpaceId = spaces[0]?.id || 'personal';
+  if (activeSpaceId && !spaces.some(s => s.id === activeSpaceId)) activeSpaceId = null;
+}
+function applySpacePayload(payload) {
+  if (!payload || !Array.isArray(payload.items)) return;
+  spaces = payload.items.map(s => ({
+    id: s.id,
+    name: s.name,
+    color: s.color,
+    updatedAt: Number(s.updatedAt || payload.updatedAt || 0) || undefined,
+  }));
+  spacesUpdatedAt = Number(payload.updatedAt || 0);
+  deletedSpaceIds = payload.deletedIds || payload.deletedSpaceIds || {};
+  ensureSelectedSpace();
+}
 function mergeById(preferred, fallback) {
   const map = new Map();
   (fallback || []).forEach(item => { if (item?.id) map.set(item.id, item); });
   (preferred || []).forEach(item => { if (item?.id) map.set(item.id, item); });
   return [...map.values()];
 }
-function mergeSpaceState(local, cloud) {
-  const localList = Array.isArray(local.spaces) ? local.spaces : [];
-  const cloudList = Array.isArray(cloud.spaces) ? cloud.spaces : [];
-  const localAt = spacesStamp(local);
-  const cloudAt = spacesStamp(cloud);
-  const deleted = { ...(cloud.deletedSpaceIds || {}), ...(local.deletedSpaceIds || {}) };
-  const localBuiltin = isBuiltinOnlySpaces(localList);
-  const cloudBuiltin = isBuiltinOnlySpaces(cloudList);
-  const map = new Map();
-  const put = (list, listAt) => {
-    (list || []).forEach(s => {
-      if (!s?.id || deleted[s.id]) return;
-      const nextAt = Number(s.updatedAt || listAt || 0);
-      const prev = map.get(s.id);
-      if (!prev || nextAt >= Number(prev.updatedAt || 0)) {
-        map.set(s.id, { id: s.id, name: s.name, color: s.color, updatedAt: nextAt || undefined });
-      }
-    });
-  };
-  if (localBuiltin && !cloudBuiltin && cloudList.length && !(localAt > cloudAt && Object.keys(local.deletedSpaceIds || {}).length)) {
-    put(cloudList, cloudAt);
-  } else if (cloudBuiltin && !localBuiltin && localList.length && !(cloudAt > localAt && Object.keys(cloud.deletedSpaceIds || {}).length)) {
-    put(localList, localAt);
-  } else {
-    put(cloudList, cloudAt);
-    put(localList, localAt);
-  }
-  const items = [...map.values()].map(s => {
-    const row = { id: s.id, name: s.name, color: s.color };
-    if (s.updatedAt) row.updatedAt = s.updatedAt;
-    return row;
-  });
-  return {
-    spaces: items,
-    spacesUpdatedAt: Math.max(localAt, cloudAt, ...items.map(s => Number(s.updatedAt || 0)), 0),
-    deletedSpaceIds: deleted,
-  };
-}
 function mergeAppState(local, cloud) {
   const cloudAt = Number(cloud.updatedAt || 0);
   const localAt = Number(local.updatedAt || 0);
   const cloudNewer = cloudAt >= localAt;
   return {
-    ...mergeSpaceState(local, cloud),
+    spaces: local.spaces,
+    spacesUpdatedAt: local.spacesUpdatedAt,
+    deletedSpaceIds: local.deletedSpaceIds,
     inbox: mergeById(cloudNewer ? cloud.inbox : local.inbox, cloudNewer ? local.inbox : cloud.inbox),
     notes: mergeById(cloudNewer ? cloud.notes : local.notes, cloudNewer ? local.notes : cloud.notes),
     eventMeta: cloudNewer
@@ -654,31 +633,41 @@ function mergeAppState(local, cloud) {
   };
 }
 function applyMergedState(merged) {
-  spaces = merged.spaces || [];
   inbox = merged.inbox || inbox;
   notes = merged.notes || notes;
   eventMeta = merged.eventMeta || eventMeta;
   completedIds = new Set(merged.completedIds || [...completedIds]);
   localStateUpdatedAt = Number(merged.updatedAt || localStateUpdatedAt || 0);
-  spacesUpdatedAt = Number(merged.spacesUpdatedAt || spacesUpdatedAt || 0);
-  deletedSpaceIds = merged.deletedSpaceIds || deletedSpaceIds;
-  if (!spaces.some(s => s.id === selectedSpaceId)) selectedSpaceId = spaces[0]?.id || 'personal';
-  if (activeSpaceId && !spaces.some(s => s.id === activeSpaceId)) activeSpaceId = null;
 }
-async function fetchCloudState() {
-  const res = await fetch(`${_sbUrl}/rest/v1/settings?key=eq.app_state&select=value`, { headers: _sbHeaders() });
+async function fetchSetting(key) {
+  const res = await fetch(`${_sbUrl}/rest/v1/settings?key=eq.${encodeURIComponent(key)}&select=value`, { headers: _sbHeaders() });
   if (!res.ok) throw new Error(`settings ${res.status}`);
   const rows = await res.json();
-  return rows.length ? (parseSetting(rows[0].value) || {}) : null;
+  return rows.length ? parseSetting(rows[0].value) : null;
+}
+async function upsertSetting(key, obj) {
+  const value = JSON.stringify(obj);
+  const headers = { ..._sbHeaders(), Prefer: 'resolution=merge-duplicates,return=minimal' };
+  const post = await fetch(`${_sbUrl}/rest/v1/settings`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ key, value }),
+  });
+  if (post.ok) return true;
+  const patch = await fetch(`${_sbUrl}/rest/v1/settings?key=eq.${encodeURIComponent(key)}`, {
+    method: 'PATCH',
+    headers: { ..._sbHeaders(), Prefer: 'return=minimal' },
+    body: JSON.stringify({ value }),
+  });
+  return patch.ok;
+}
+async function fetchCloudState() {
+  return fetchSetting('app_state');
 }
 async function writeCloudState(state) {
-  const res = await fetch(`${_sbUrl}/rest/v1/settings`, {
-    method: 'POST',
-    headers: { ..._sbHeaders(), Prefer: 'resolution=merge-duplicates,return=minimal' },
-    body: JSON.stringify({ key: 'app_state', value: JSON.stringify(state) }),
-  });
-  supabaseHasSettings = res.ok;
-  return res.ok;
+  const ok = await upsertSetting('app_state', state);
+  supabaseHasSettings = ok;
+  return ok;
 }
 async function persistCloud() {
   if (!_sbUrl || !_sbKey || supabaseHasSettings === false) return;
@@ -697,23 +686,52 @@ async function persistCloud() {
     cloudSyncBusy = false;
   }
 }
+async function loadSpacesFromCloud() {
+  if (!_sbUrl || !_sbKey) return;
+  let remote = await fetchSetting('app_spaces');
+  if (!remote || !Array.isArray(remote.items)) {
+    const app = await fetchSetting('app_state');
+    if (app && Array.isArray(app.spaces)) {
+      remote = {
+        items: app.spaces,
+        updatedAt: Number(app.spacesUpdatedAt || app.updatedAt || 0),
+        deletedIds: app.deletedSpaceIds || {},
+      };
+    }
+  }
+  const localAt = Number(spacesUpdatedAt || 0);
+  const remoteAt = Number(remote?.updatedAt || 0);
+  const remoteItems = Array.isArray(remote?.items) ? remote.items : null;
+  const localIsDefault = !spaces.length || (spaces.length === 4 && spaces.every(s => ['work','personal','study','rest'].includes(s.id)));
+  const shouldTakeRemote = remoteItems && (
+    remoteAt > localAt
+    || (localAt === 0 && remoteItems.length)
+    || (remoteAt >= localAt && localIsDefault && remoteItems.some(s => !['work','personal','study','rest'].includes(s.id)))
+  );
+  if (shouldTakeRemote) {
+    applySpacePayload(remote);
+    writeLocalCache();
+    return true;
+  }
+  if (!remoteItems || localAt > remoteAt) {
+    await upsertSetting('app_spaces', spacePayload());
+  }
+  return false;
+}
 async function pullCloudState() {
   if (!_sbUrl || !_sbKey || supabaseHasSettings === false || cloudSyncBusy) return;
   if (document.activeElement && document.getElementById('spaceSettings')?.contains(document.activeElement)) return;
   cloudSyncBusy = true;
   try {
+    const spacesChanged = await loadSpacesFromCloud();
     const cloud = await fetchCloudState();
     supabaseHasSettings = true;
-    if (!cloud) {
-      cloudSyncBusy = false;
-      await persistCloud();
-      return;
+    if (cloud) {
+      const merged = mergeAppState(snapshotState(), cloud);
+      applyMergedState(merged);
+      writeLocalCache();
     }
-    const before = JSON.stringify(spaces);
-    const merged = mergeAppState(snapshotState(), cloud);
-    applyMergedState(merged);
-    writeLocalCache();
-    if (before !== JSON.stringify(spaces)) {
+    if (spacesChanged) {
       renderSpaces();
       renderSpacePicker();
       renderAll();
@@ -729,11 +747,14 @@ async function loadCloudState() {
   try {
     const cloud = await fetchCloudState();
     supabaseHasSettings = true;
-    if (!cloud) { await writeCloudState(snapshotState()); return; }
-    const merged = mergeAppState(snapshotState(), cloud);
-    applyMergedState(merged);
-    writeLocalCache();
-    await writeCloudState(merged);
+    if (!cloud) await writeCloudState(snapshotState());
+    else {
+      const merged = mergeAppState(snapshotState(), cloud);
+      applyMergedState(merged);
+      writeLocalCache();
+      await writeCloudState(merged);
+    }
+    await loadSpacesFromCloud();
   } catch {
     supabaseHasSettings = false;
   }
@@ -749,9 +770,15 @@ function startCloudSync() {
   window.addEventListener('focus', () => { pullCloudState().catch(() => {}); });
 }
 async function persistSpacesNow() {
-  persistLocal({ spaces: true });
-  clearTimeout(cloudSaveTimer);
-  await persistCloud();
+  spacesUpdatedAt = Date.now();
+  writeLocalCache();
+  try {
+    const ok = await upsertSetting('app_spaces', spacePayload());
+    if (!ok) throw new Error('spaces upsert failed');
+    supabaseHasSettings = true;
+  } catch (e) {
+    showToast('스페이스 저장에 실패했습니다. 네트워크 후 다시 시도하세요', 5000);
+  }
 }
 function spaceOf(id) { return spaces.find(s => s.id === id) || spaces[0] || DEFAULT_SPACES[1]; }
 function itemSpace(e) { return spaceOf((e && (e.spaceId || eventMeta[e.id]?.spaceId)) || 'personal'); }
@@ -979,24 +1006,27 @@ function renderSpaces() {
   if (settings) settings.innerHTML = spaces.map(s => `<div style="display:flex;align-items:center;gap:8px;margin-bottom:6px"><input type="color" value="${escapeHtml(s.color)}" onchange="updateSpace('${escapeInlineJs(s.id)}',{color:this.value})" title="색상" style="width:32px;height:28px;padding:0;border:none;background:transparent;cursor:pointer"><input class="fi" value="${escapeHtml(s.name)}" onchange="updateSpace('${escapeInlineJs(s.id)}',{name:this.value.trim()})" style="flex:1;margin:0"><button class="ghost" onclick="removeSpace('${escapeInlineJs(s.id)}')">삭제</button></div>`).join('') || '<div class="muted">스페이스가 없습니다</div>';
 }
 function filterSpace(id) { activeSpaceId = id; renderSpaces(); renderAll(); }
-function addSpace() {
+async function addSpace() {
   const name = (document.getElementById('newSpaceName').value||'').trim();
   if (!name) return showToast('이름을 입력하세요');
   const now = Date.now();
   spaces.push({ id: uid(), name, color: document.getElementById('newSpaceColor').value, updatedAt: now });
   document.getElementById('newSpaceName').value='';
-  persistSpacesNow(); renderSpaces(); renderSpacePicker();
+  renderSpaces(); renderSpacePicker();
+  await persistSpacesNow();
 }
-function updateSpace(id, patch) {
+async function updateSpace(id, patch) {
   if (patch.name !== undefined && !patch.name) return showToast('이름을 입력하세요');
   const now = Date.now();
   spaces = spaces.map(s => s.id === id ? { ...s, ...patch, updatedAt: now } : s);
-  persistSpacesNow(); renderSpaces(); renderSpacePicker(); renderAll();
+  renderSpaces(); renderSpacePicker(); renderAll();
+  await persistSpacesNow();
 }
-function removeSpace(id) {
+async function removeSpace(id) {
   deletedSpaceIds = { ...deletedSpaceIds, [id]: Date.now() };
   spaces = spaces.filter(s => s.id !== id);
-  persistSpacesNow(); renderSpaces(); renderSpacePicker(); renderAll();
+  renderSpaces(); renderSpacePicker(); renderAll();
+  await persistSpacesNow();
 }
 function renderSpacePicker() {
   const el = document.getElementById('spacePicker');
