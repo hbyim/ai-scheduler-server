@@ -485,6 +485,8 @@ let gcalAuthenticated = false, icloudConnected = false;
 let _sbUrl = 'https://hgnltcwzufcvzxwqgsfy.supabase.co';
 let _sbKey = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Imhnbmx0Y3d6dWZjdnp4d3Fnc2Z5Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3Nzk3NjM4MTksImV4cCI6MjA5NTMzOTgxOX0.E-ZvXk2y19vaCxZkJmuH4bJ7diA1C7OYMQgpOIZqkOI';
 let completedIds = new Set();
+let completedMap = {};
+let completedMapUpdatedAt = 0;
 let supabaseHasCompleted = false;
 let supabaseHasSettings = null;
 let localStateUpdatedAt = 0;
@@ -548,6 +550,7 @@ function parseSetting(raw) {
 }
 function loadLocalState() {
   try { completedIds = new Set(JSON.parse(localStorage.getItem('completedEventIds') || '[]')); } catch { completedIds = new Set(); }
+  try { completedMap = JSON.parse(localStorage.getItem('archCompletedMap') || '{}') || {}; } catch { completedMap = {}; }
   try { spaces = JSON.parse(localStorage.getItem('archSpaces') || 'null') || DEFAULT_SPACES.slice(); } catch { spaces = DEFAULT_SPACES.slice(); }
   try { inbox = JSON.parse(localStorage.getItem('archInbox') || '[]'); } catch { inbox = []; }
   try { notes = JSON.parse(localStorage.getItem('archNotes') || '[]'); } catch { notes = []; }
@@ -558,9 +561,16 @@ function loadLocalState() {
   eventMetaUpdatedAt = Number(localStorage.getItem('archEventMetaUpdatedAt') || 0) || 0;
   inboxUpdatedAt = Number(localStorage.getItem('archInboxUpdatedAt') || 0) || 0;
   notesUpdatedAt = Number(localStorage.getItem('archNotesUpdatedAt') || 0) || 0;
+  completedMapUpdatedAt = Number(localStorage.getItem('archCompletedMapUpdatedAt') || 0) || 0;
+  if (!Object.keys(completedMap).length) {
+    [...completedIds].forEach(id => { completedMap[id] = { completed: true, updatedAt: 1 }; });
+  }
+  syncCompletedIdsFromMap();
 }
 function writeLocalCache() {
   localStorage.setItem('completedEventIds', JSON.stringify([...completedIds]));
+  localStorage.setItem('archCompletedMap', JSON.stringify(completedMap));
+  localStorage.setItem('archCompletedMapUpdatedAt', String(completedMapUpdatedAt));
   localStorage.setItem('archSpaces', JSON.stringify(spaces));
   localStorage.setItem('archInbox', JSON.stringify(inbox));
   localStorage.setItem('archNotes', JSON.stringify(notes));
@@ -590,6 +600,8 @@ function snapshotState() {
     eventMetaUpdatedAt,
     inboxUpdatedAt,
     notesUpdatedAt,
+    completedMap,
+    completedMapUpdatedAt,
     deletedSpaceIds,
   };
 }
@@ -640,12 +652,13 @@ function mergeAppState(local, cloud) {
     notes: local.notes,
     inboxUpdatedAt: local.inboxUpdatedAt,
     notesUpdatedAt: local.notesUpdatedAt,
-    completedIds: [...new Set([...(cloud.completedIds || []), ...(local.completedIds || [])])],
+    completedMap: local.completedMap,
+    completedMapUpdatedAt: local.completedMapUpdatedAt,
+    completedIds: [...new Set(Object.keys(local.completedMap || {}).filter(id => local.completedMap[id]?.completed))],
     updatedAt: Math.max(localAt, cloudAt),
   };
 }
 function applyMergedState(merged) {
-  completedIds = new Set(merged.completedIds || [...completedIds]);
   localStateUpdatedAt = Number(merged.updatedAt || localStateUpdatedAt || 0);
 }
 async function fetchSetting(key) {
@@ -735,6 +748,7 @@ async function pullCloudState() {
     const spacesChanged = await loadSpacesFromCloud();
     const metaChanged = await loadEventMetaFromCloud();
     const listsChanged = await loadInboxNotesFromCloud();
+    const completedChanged = await loadCompletedFromCloud();
     const cloud = await fetchCloudState();
     supabaseHasSettings = true;
     if (cloud) {
@@ -742,7 +756,7 @@ async function pullCloudState() {
       applyMergedState(merged);
       writeLocalCache();
     }
-    if (spacesChanged || metaChanged || listsChanged) {
+    if (spacesChanged || metaChanged || listsChanged || completedChanged) {
       renderSpaces();
       renderSpacePicker();
       renderAll();
@@ -768,6 +782,7 @@ async function loadCloudState() {
     await loadSpacesFromCloud();
     await loadEventMetaFromCloud();
     await loadInboxNotesFromCloud();
+    await loadCompletedFromCloud();
   } catch {
     supabaseHasSettings = false;
   }
@@ -913,9 +928,66 @@ function withSavedSpace(saved, spaceId) {
   if (row.id) rememberEventSpace(row.id, row.spaceId || spaceId);
   return row;
 }
+function syncCompletedIdsFromMap() {
+  completedIds = new Set(Object.keys(completedMap || {}).filter(id => completedMap[id]?.completed));
+}
+function completedPayload() {
+  return { items: completedMap || {}, updatedAt: Number(completedMapUpdatedAt || 0) };
+}
+function idsToCompletedMap(ids, updatedAt) {
+  const items = {};
+  (ids || []).forEach(id => { if (id) items[id] = { completed: true, updatedAt: Number(updatedAt || 1) }; });
+  return items;
+}
+async function loadCompletedFromCloud() {
+  if (!_sbUrl || !_sbKey) return false;
+  let remote = await fetchSetting('app_completed');
+  if (!remote || typeof remote !== 'object') remote = {};
+  if (!remote.items) {
+    const app = await fetchSetting('app_state');
+    if (app) {
+      if (app.completedMap && typeof app.completedMap === 'object') {
+        remote = { items: app.completedMap, updatedAt: Number(app.completedMapUpdatedAt || app.updatedAt || 0) };
+      } else if (Array.isArray(app.completedIds)) {
+        remote = { items: idsToCompletedMap(app.completedIds, 1), updatedAt: Number(app.updatedAt || 1) };
+      }
+    }
+  }
+  const remoteItems = remote.items && typeof remote.items === 'object' ? remote.items : {};
+  const before = JSON.stringify(completedMap);
+  completedMap = mergeEventMetaMaps(completedMap, remoteItems);
+  completedMapUpdatedAt = Math.max(
+    Number(completedMapUpdatedAt || 0),
+    Number(remote.updatedAt || 0),
+    ...Object.values(completedMap).map(v => Number(v?.updatedAt || 0)),
+  );
+  syncCompletedIdsFromMap();
+  writeLocalCache();
+  const localAt = Number(completedMapUpdatedAt || 0);
+  const remoteAt = Number(remote.updatedAt || 0);
+  if (!remote.items || localAt > remoteAt) {
+    await upsertSetting('app_completed', completedPayload());
+  }
+  return before !== JSON.stringify(completedMap);
+}
+async function persistCompletedNow() {
+  completedMapUpdatedAt = Date.now();
+  syncCompletedIdsFromMap();
+  writeLocalCache();
+  try {
+    const ok = await upsertSetting('app_completed', completedPayload());
+    if (!ok) throw new Error('completed upsert failed');
+    supabaseHasSettings = true;
+  } catch {}
+}
 function spaceOf(id) { return spaces.find(s => s.id === id) || spaces[0] || DEFAULT_SPACES[1]; }
 function itemSpace(e) { return spaceOf((e && (e.spaceId || eventMeta[e.id]?.spaceId)) || 'personal'); }
-function isCompleted(e) { return !!(e && (completedIds.has(e.id) || e.completed)); }
+function isCompleted(e) {
+  if (!e) return false;
+  const rec = completedMap[e.id];
+  if (rec) return !!rec.completed;
+  return completedIds.has(e.id) || !!e.completed;
+}
 function allEvents() {
   return [...events, ...gcalEvents, ...icloudEvents].map(e => ({
     ...e, spaceId: e.spaceId || eventMeta[e.id]?.spaceId || 'personal', completed: isCompleted(e),
@@ -1025,7 +1097,10 @@ async function loadEvents() {
     const res = await fetch(`${_sbUrl}/rest/v1/events?order=date.asc,time.asc`, { headers: _sbHeaders() });
     if (!res.ok) throw new Error(`Supabase ${res.status}: ${await res.text()}`);
     events = (await res.json()).map(_toFront);
-    events.forEach(e => { if (e.completed) completedIds.add(e.id); });
+    events.forEach(e => {
+      if (e.completed && !completedMap[e.id]) completedMap[e.id] = { completed: true, updatedAt: 1 };
+    });
+    syncCompletedIdsFromMap();
     await loadCloudState();
     startCloudSync();
     setSaveStatus('ok', `${events.length}개 일정 · 동기화됨`);
@@ -1530,11 +1605,12 @@ async function saveEvent(){
 }
 
 async function toggleCompleted(id, checked) {
-  if (checked) completedIds.add(id); else completedIds.delete(id);
-  persistLocal();
+  completedMap[id] = { completed: !!checked, updatedAt: Date.now() };
+  syncCompletedIdsFromMap();
   [events, gcalEvents, icloudEvents].forEach(list => { const item=list.find(e=>e.id===id); if(item) item.completed=checked; });
   renderAll();
   if (document.getElementById('detailModal').style.display==='flex' && currentEventId===id) showDetail(id);
+  persistCompletedNow();
   const local = events.find(e => e.id === id);
   if (local && supabaseHasCompleted && _sbUrl && _sbKey) {
     try { await fetch(`${_sbUrl}/rest/v1/events?id=eq.${encodeURIComponent(id)}`, { method:'PATCH', headers:_sbHeaders(), body: JSON.stringify({ completed: checked }) }); } catch {}
