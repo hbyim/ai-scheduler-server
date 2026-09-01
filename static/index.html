@@ -2,7 +2,7 @@
 <html lang="ko">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>일정</title>
 <link rel="manifest" href="/manifest.json">
 <meta name="theme-color" content="#3d3a36">
@@ -32,7 +32,8 @@
     --hour-end: 22;
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
-  html, body { height: 100%; }
+  html, body { height: 100%; height: 100dvh; overflow: hidden; }
+  html { -webkit-text-size-adjust: 100%; }
   body {
     font-family: "Pretendard", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
     background: var(--bg);
@@ -41,9 +42,11 @@
     line-height: 1.45;
     background-image: radial-gradient(rgba(44,42,38,.035) .7px, transparent .7px);
     background-size: 4px 4px;
+    overscroll-behavior: none;
   }
   button { font-family: inherit; }
-  .app { display: grid; grid-template-columns: var(--rail) var(--panel-w) 1fr; height: 100vh; min-width: 0; }
+  .show-mobile { display: none !important; }
+  .app { display: grid; grid-template-columns: var(--rail) var(--panel-w) 1fr; height: 100%; min-width: 0; }
   .app.calendar-only { grid-template-columns: var(--rail) 1fr; }
   .app.calendar-only .panel { display: none; }
   .app.inbox-only { grid-template-columns: var(--rail) 1fr; }
@@ -115,8 +118,9 @@
     display: flex; align-items: center; justify-content: space-between; gap: 10px;
     padding: 10px 16px; border-bottom: 1px solid var(--border); background: var(--surface);
   }
+  .topbar-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
   .nav { display: flex; align-items: center; gap: 6px; min-width: 0; }
-  .title { font-size: 16px; font-weight: 650; letter-spacing: -.02em; white-space: nowrap; }
+  .title { font-size: 16px; font-weight: 650; letter-spacing: -.02em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .icon-btn {
     width: 30px; height: 30px; border: 1px solid var(--border); background: var(--surface);
     border-radius: 8px; cursor: pointer; color: var(--text);
@@ -138,8 +142,8 @@
     border-radius: 8px; cursor: pointer; font-size: 12px; font-weight: 600;
   }
 
-  .cal-wrap { flex: 1; overflow: auto; padding: 12px 16px 20px; }
-  .time-cal { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; overflow: hidden; min-width: 520px; }
+  .cal-wrap { flex: 1; overflow: auto; padding: 12px 16px 20px; -webkit-overflow-scrolling: touch; }
+  .time-cal { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; overflow: hidden; min-width: 0; width: 100%; }
   .cal-head { display: grid; border-bottom: 1px solid var(--border); position: sticky; top: 0; background: var(--surface); z-index: 4; }
   .head-cell { text-align: center; padding: 10px 4px 8px; border-right: 1px solid var(--border); }
   .head-cell .dow { font-size: 11px; color: var(--muted); font-weight: 600; }
@@ -233,17 +237,92 @@
     border-radius: 10px; padding: 10px; width: 200px; box-shadow: 0 8px 24px rgba(44,42,38,.12); z-index: 10; display: none;
   }
   .filter-pop label { display: flex; gap: 8px; align-items: center; padding: 5px 0; font-size: 12px; cursor: pointer; }
+  .space-strip {
+    display: none;
+    gap: 6px; overflow-x: auto; padding: 0 12px 10px;
+    -webkit-overflow-scrolling: touch;
+  }
+  .space-chip {
+    flex: 0 0 auto; border: 1px solid var(--border); background: #fff; border-radius: 99px;
+    padding: 5px 10px; cursor: pointer; display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text);
+  }
+  .space-chip.active { border-color: var(--accent); background: var(--accent-soft); }
+
+  @media (max-width: 1100px) {
+    :root { --panel-w: 260px; --rail: 56px; }
+    .topbar { flex-wrap: wrap; }
+    .mday { min-height: 80px; }
+  }
 
   @media (max-width: 860px) {
-    .app, .app.calendar-only, .app.inbox-only { grid-template-columns: 1fr; grid-template-rows: 52px 1fr; }
-    .rail { flex-direction: row; height: 52px; padding: 6px 8px; gap: 4px; overflow-x: auto; }
+    .hide-mobile { display: none !important; }
+    .show-mobile { display: inline-flex !important; }
+    :root { --hour-h: 44px; }
+    .app, .app.calendar-only, .app.inbox-only {
+      grid-template-columns: 1fr;
+      grid-template-rows: 1fr auto;
+      grid-template-areas: "stage" "rail";
+    }
+    .rail {
+      grid-area: rail;
+      flex-direction: row;
+      height: calc(56px + env(safe-area-inset-bottom, 0px));
+      padding: 4px 6px env(safe-area-inset-bottom, 0px);
+      gap: 2px; overflow-x: auto; justify-content: space-around;
+    }
+    .rail-btn { width: auto; min-width: 52px; min-height: 48px; font-size: 10px; flex: 1; }
+    .rail-btn svg { width: 18px; height: 18px; }
     .rail-spaces, .mark { display: none; }
-    .rail-bottom { margin: 0 0 0 auto; }
-    .panel { position: fixed; inset: 52px 0 0 0; z-index: 30; display: none; }
+    .rail-bottom { margin: 0; }
+    .stage { grid-area: stage; display: flex; min-height: 0; }
+    .app.inbox-only .stage { display: flex; }
+    .panel {
+      position: fixed; left: 0; right: 0; top: 0;
+      bottom: calc(56px + env(safe-area-inset-bottom, 0px));
+      z-index: 30; display: none; border-right: none;
+      padding-top: env(safe-area-inset-top, 0px);
+    }
     .app.inbox-open .panel, .app.inbox-only .panel { display: flex; }
-    .stage { display: flex; }
-    .app.inbox-only .stage { display: none; }
+    .space-strip { display: flex; }
+    .panel-tabs { display: none; }
+    .capture-hint { display: none; }
+    .topbar { padding: 8px 10px; gap: 8px; align-items: stretch; flex-direction: column; }
+    .nav { width: 100%; }
+    .title { flex: 1; font-size: 14px; }
+    .icon-btn { width: 36px; height: 36px; }
+    .ghost, .primary { height: 36px; }
+    .topbar-actions { width: 100%; justify-content: space-between; }
+    .status span:last-child { display: none; }
+    .views { flex: 1; justify-content: space-between; }
+    .view { flex: 1; padding: 7px 6px; }
     .cal-wrap { padding: 8px; }
+    .time-cal { border-radius: 10px; min-width: calc(36px + 72px * var(--cols, 1)); }
+    .time-cal.fit { min-width: 0; }
+    .head-cell { padding: 8px 2px 6px; }
+    .head-cell .num { font-size: 15px; }
+    .head-cell.is-today .num { width: 26px; height: 26px; font-size: 13px; }
+    .block { left: 2px; right: 2px; padding: 3px 5px 3px 6px; font-size: 11px; }
+    .month { border-radius: 10px; }
+    .mday { min-height: 68px; padding: 4px 3px; }
+    .mev { font-size: 10px; padding: 1px 4px; }
+    .mdow { padding: 6px 0; }
+    .overlay { align-items: flex-end; padding: 0; }
+    .modal {
+      width: 100%; max-width: 100%; max-height: 90dvh;
+      border-radius: 16px 16px 0 0;
+      padding-bottom: env(safe-area-inset-bottom, 0px);
+    }
+    .row { grid-template-columns: 1fr; }
+    .prios { flex-wrap: wrap; }
+    .toast { bottom: calc(68px + env(safe-area-inset-bottom, 0px)); max-width: calc(100vw - 24px); }
+    .fi, .capture input, textarea { font-size: 16px; }
+    .filter-pop { right: auto; left: 0; }
+  }
+
+  @media (max-width: 480px) {
+    .mday { min-height: 56px; }
+    .mev:nth-child(n+3) { display: none; }
+    .alarm { width: 100%; max-width: 100%; border-radius: 16px 16px 0 0; }
   }
 </style>
 </head>
@@ -277,8 +356,10 @@
   <aside class="panel" id="sidePanel">
     <div class="panel-head">
       <h2 id="panelTitle">Inbox</h2>
-      <button class="ghost" onclick="setLayout('calendar')">캘린더만</button>
+      <button class="ghost hide-mobile" onclick="setLayout('calendar')">캘린더만</button>
+      <button class="ghost show-mobile" onclick="setLayout('calendar')">닫기</button>
     </div>
+    <div class="space-strip" id="spaceStrip"></div>
     <div class="panel-tabs">
       <button class="panel-tab active" id="tabInbox" onclick="setPanel('inbox')">Inbox</button>
       <button class="panel-tab" id="tabToday" onclick="setPanel('today')">Today</button>
@@ -300,13 +381,13 @@
         <button class="icon-btn" onclick="navigate(1)">›</button>
         <button class="ghost" onclick="goToday()">오늘</button>
       </div>
-      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:flex-end;">
+      <div class="topbar-actions">
         <span class="status"><span class="dot" id="saveDot"></span><span id="saveText">연결 중…</span></span>
         <button class="ghost" id="notifBtn" onclick="enableNotifications()" style="display:none">알림</button>
         <div class="views">
           <button class="view" id="tab-day" onclick="setView('day')">일</button>
           <button class="view" id="tab-three" onclick="setView('three')">3일</button>
-          <button class="view active" id="tab-week" onclick="setView('week')">주</button>
+          <button class="view" id="tab-week" onclick="setView('week')">주</button>
           <button class="view" id="tab-month" onclick="setView('month')">월</button>
         </div>
         <div class="filter-menu">
@@ -374,7 +455,7 @@
 </div>
 
 <div class="overlay" id="detailModal" style="display:none" onclick="closeModalOnOverlay(event)">
-  <div class="modal" style="width:400px">
+  <div class="modal" id="detailModalBox">
     <div class="modal-h"><h3 id="detailTitle"></h3><button class="icon-btn" onclick="closeModal('detailModal')">✕</button></div>
     <div class="modal-b" id="detailBody"></div>
     <div class="modal-f" style="justify-content:space-between">
@@ -471,6 +552,10 @@ const API_BASE = window.__API_BASE__ || '';
 const ICLOUD_API_BASE = window.__ICLOUD_API_BASE__ || API_BASE;
 const GCAL_API_BASE = window.__GCAL_API_BASE__ || API_BASE;
 const HOUR_START = 7, HOUR_END = 22, HOUR_H = 56;
+function isNarrow() { return window.matchMedia('(max-width: 860px)').matches; }
+function isPhone() { return window.matchMedia('(max-width: 640px)').matches; }
+function hourHeight() { return isNarrow() ? 44 : HOUR_H; }
+function timeLabW() { return isNarrow() ? 36 : 48; }
 const DAYS_KO = ['일','월','화','수','목','금','토'];
 const MONTHS_KO = ['1월','2월','3월','4월','5월','6월','7월','8월','9월','10월','11월','12월'];
 const DEFAULT_SPACES = [
@@ -503,7 +588,7 @@ let spaces = [];
 let inbox = [];
 let notes = [];
 let eventMeta = {};
-let currentView = 'week';
+let currentView = isPhone() ? 'day' : (isNarrow() ? 'three' : 'week');
 let currentDate = new Date();
 let currentEventId = null;
 let editingEventId = null;
@@ -1028,7 +1113,7 @@ function fmtDate(d) { return `${d.getFullYear()}-${String(d.getMonth()+1).padSta
 function fmtTime(h, m) { return `${String(h).padStart(2,'0')}:${String(m).padStart(2,'0')}`; }
 function parseTime(str) { if (!str) return null; const [h,m] = str.split(':').map(Number); return h*60+m; }
 function today() { return fmtDate(new Date()); }
-function minutesToY(min) { return ((min - HOUR_START * 60) / 60) * HOUR_H; }
+function minutesToY(min) { return ((min - HOUR_START * 60) / 60) * hourHeight(); }
 function timeToLabel(t) { if (!t) return '종일'; const h = parseInt(t.slice(0,2),10); const m = t.slice(3); const ap = h < 12 ? 'am' : 'pm'; const hh = h % 12 || 12; return m === '00' ? `${hh}${ap}` : `${hh}:${m}${ap}`; }
 function escapeHtml(value) {
   return String(value ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
@@ -1230,6 +1315,11 @@ function renderSpaces() {
   const el = document.getElementById('spaceList');
   el.innerHTML = `<button class="space-dot ${activeSpaceId?'' :'active'}" style="--c:#c9c3b8;background:#c9c3b8" title="전체" onclick="filterSpace(null)"></button>` +
     spaces.map(s => `<button class="space-dot ${activeSpaceId===s.id?'active':''}" style="--c:${s.color};background:${s.color}" title="${escapeHtml(s.name)}" onclick="filterSpace('${escapeInlineJs(s.id)}')"></button>`).join('');
+  const strip = document.getElementById('spaceStrip');
+  if (strip) {
+    strip.innerHTML = `<button type="button" class="space-chip ${activeSpaceId?'':'active'}" onclick="filterSpace(null)"><span class="chip" style="--c:#c9c3b8"></span>전체</button>` +
+      spaces.map(s => `<button type="button" class="space-chip ${activeSpaceId===s.id?'active':''}" onclick="filterSpace('${escapeInlineJs(s.id)}')"><span class="chip" style="--c:${s.color}"></span>${escapeHtml(s.name)}</button>`).join('');
+  }
   const settings = document.getElementById('spaceSettings');
   if (settings) settings.innerHTML = spaces.map(s => `<div style="display:flex;align-items:center;gap:8px;margin-bottom:6px"><input type="color" value="${escapeHtml(s.color)}" onchange="updateSpace('${escapeInlineJs(s.id)}',{color:this.value})" title="색상" style="width:32px;height:28px;padding:0;border:none;background:transparent;cursor:pointer"><input class="fi" value="${escapeHtml(s.name)}" onchange="updateSpace('${escapeInlineJs(s.id)}',{name:this.value.trim()})" style="flex:1;margin:0"><button class="ghost" onclick="removeSpace('${escapeInlineJs(s.id)}')">삭제</button></div>`).join('') || '<div class="muted">스페이스가 없습니다</div>';
 }
@@ -1266,10 +1356,12 @@ function setLayout(mode) {
   layoutMode = mode;
   const app = document.getElementById('appRoot');
   app.classList.remove('calendar-only','inbox-only','inbox-open');
-  if (mode === 'calendar') app.classList.add('calendar-only');
+  if (mode === 'calendar') {
+    app.classList.add('calendar-only');
+    ['railInbox','railToday','railNotes'].forEach(id => document.getElementById(id)?.classList.remove('active'));
+  }
   if (mode === 'inbox') app.classList.add('inbox-only');
   document.getElementById('railCal').classList.toggle('active', mode === 'calendar');
-  if (mode !== 'calendar') document.getElementById('railCal').classList.remove('active');
 }
 function setPanel(mode) {
   panelMode = mode;
@@ -1413,8 +1505,12 @@ function renderCalendar() {
   if (currentView==='month') { renderMonth(wrap); return; }
   const dates = viewDates();
   const cols = dates.length;
-  const grid = `48px repeat(${cols}, 1fr)`;
-  let html = `<div class="time-cal"><div class="cal-head" style="grid-template-columns:${grid}"><div></div>`;
+  const hh = hourHeight();
+  const lab = timeLabW();
+  const colMin = isNarrow() ? 72 : 88;
+  const grid = `${lab}px repeat(${cols}, minmax(${colMin}px, 1fr))`;
+  const fit = cols <= 3 ? ' fit' : '';
+  let html = `<div class="time-cal${fit}" style="--cols:${cols}"><div class="cal-head" style="grid-template-columns:${grid}"><div></div>`;
   dates.forEach(d => {
     const ds=fmtDate(d), isT=ds===today();
     html += `<div class="head-cell ${isT?'is-today':''}"><div class="dow">${DAYS_KO[d.getDay()]}</div><div class="num">${d.getDate()}</div></div>`;
@@ -1430,8 +1526,8 @@ function renderCalendar() {
     if (collapsed) html += `<div class="more" onclick="allDayExpanded['${key}']=true;renderCalendar()">+${items.length-2}</div>`;
     html += `</div>`;
   });
-  html += `</div><div class="grid-body" style="grid-template-columns:${grid};height:${(HOUR_END-HOUR_START)*HOUR_H}px">`;
-  html += `<div>${Array.from({length:HOUR_END-HOUR_START},(_,i)=>`<div class="time-lab" style="height:${HOUR_H}px">${timeLabel(HOUR_START+i)}</div>`).join('')}</div>`;
+  html += `</div><div class="grid-body" style="grid-template-columns:${grid};height:${(HOUR_END-HOUR_START)*hh}px">`;
+  html += `<div>${Array.from({length:HOUR_END-HOUR_START},(_,i)=>`<div class="time-lab" style="height:${hh}px">${timeLabel(HOUR_START+i)}</div>`).join('')}</div>`;
   dates.forEach(d => {
     const ds=fmtDate(d);
     html += `<div class="day-col" ondragover="allowDrop(event)" ondrop="dropOnDay(event,'${ds}')">`;
@@ -1486,7 +1582,7 @@ function onEventDrag(e,id){ e.dataTransfer.setData('text/event-id', id); }
 function hourFromOffset(e, col) {
   const rect = col.getBoundingClientRect();
   const y = e.clientY - rect.top;
-  const mins = HOUR_START*60 + Math.round((y / HOUR_H) * 60 / 15)*15;
+  const mins = HOUR_START*60 + Math.round((y / hourHeight()) * 60 / 15)*15;
   const clipped = Math.max(HOUR_START*60, Math.min(mins, (HOUR_END-1)*60));
   return fmtTime(Math.floor(clipped/60), clipped%60);
 }
@@ -1883,6 +1979,22 @@ document.addEventListener('click', e => {
 loadLocalState();
 renderSpaces();
 setPanel('inbox');
+if (isNarrow()) setLayout('calendar');
+['day','three','week','month'].forEach(t => {
+  const el = document.getElementById('tab-' + t);
+  if (el) el.classList.toggle('active', t === currentView);
+});
+let wasNarrow = isNarrow();
+let resizeTimer = null;
+window.addEventListener('resize', () => {
+  clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(() => {
+    const nowNarrow = isNarrow();
+    if (nowNarrow && !wasNarrow && layoutMode === 'split') setLayout('calendar');
+    wasNarrow = nowNarrow;
+    renderCalendar();
+  }, 180);
+});
 loadEvents();
 </script>
 </body>
