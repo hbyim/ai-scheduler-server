@@ -29,7 +29,7 @@
     --panel-w: 300px;
     --hour-h: 56px;
     --hour-start: 7;
-    --hour-end: 22;
+    --hour-end: 24;
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
   html, body {
@@ -229,9 +229,18 @@
   .allday-item.completed { opacity: .5; text-decoration: line-through; }
   .more { font-size: 10px; color: var(--muted); padding: 2px 4px; cursor: pointer; }
 
-  .month { display: grid; grid-template-columns: repeat(7, 1fr); gap: 1px; background: var(--border); border: 1px solid var(--border); border-radius: 14px; overflow: hidden; }
+  .month {
+    display: grid;
+    grid-template-columns: repeat(7, minmax(0, 1fr));
+    gap: 1px;
+    background: var(--border);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    overflow: visible;
+    width: 100%;
+  }
   .mdow { background: var(--surface); text-align: center; padding: 8px; font-size: 11px; color: var(--muted); font-weight: 700; }
-  .mday { background: var(--surface); min-height: 96px; padding: 6px; cursor: pointer; }
+  .mday { background: var(--surface); min-height: 96px; padding: 6px; cursor: pointer; min-width: 0; }
   .mday.other { background: #f6f4ef; color: var(--muted); }
   .mday.is-today .dnum { background: var(--today); color: #fff; }
   .dnum { width: 22px; height: 22px; border-radius: 50%; display: flex; align-items: center; justify-content: center; font-size: 12px; font-weight: 600; margin-bottom: 4px; }
@@ -353,10 +362,15 @@
     .head-cell .num { font-size: 15px; }
     .head-cell.is-today .num { width: 26px; height: 26px; font-size: 13px; }
     .block { left: 2px; right: 2px; padding: 3px 5px 3px 6px; font-size: 11px; }
-    .month { border-radius: 10px; }
-    .mday { min-height: 68px; padding: 4px 3px; }
+    .month {
+      border-radius: 10px;
+      width: max-content;
+      min-width: max(100%, calc(7 * 72px));
+      grid-template-columns: repeat(7, 72px);
+    }
+    .mday { min-height: 68px; padding: 4px 3px; min-width: 72px; }
     .mev { font-size: 10px; padding: 1px 4px; }
-    .mdow { padding: 6px 0; }
+    .mdow { padding: 6px 0; min-width: 72px; }
     .overlay { align-items: flex-end; padding: 0; }
     .modal {
       width: 100%; max-width: 100%; max-height: 90dvh;
@@ -373,7 +387,12 @@
   }
 
   @media (max-width: 480px) {
-    .mday { min-height: 56px; }
+    .month {
+      min-width: max(100%, calc(7 * 64px));
+      grid-template-columns: repeat(7, 64px);
+    }
+    .mday { min-height: 56px; min-width: 64px; }
+    .mdow { min-width: 64px; }
     .mev:nth-child(n+3) { display: none; }
     .alarm { width: 100%; max-width: 100%; border-radius: 16px 16px 0 0; }
   }
@@ -604,7 +623,7 @@
 const API_BASE = window.__API_BASE__ || '';
 const ICLOUD_API_BASE = window.__ICLOUD_API_BASE__ || API_BASE;
 const GCAL_API_BASE = window.__GCAL_API_BASE__ || API_BASE;
-const HOUR_START = 7, HOUR_END = 22, HOUR_H = 56;
+const HOUR_START = 7, HOUR_END = 24, HOUR_H = 56;
 function isNarrow() { return window.matchMedia('(max-width: 860px)').matches; }
 function isPhone() { return window.matchMedia('(max-width: 640px)').matches; }
 function hourHeight() { return isNarrow() ? 44 : HOUR_H; }
@@ -1603,7 +1622,9 @@ function alldayChip(e) {
 function timedBlock(e) {
   const s=itemSpace(e), si=sourceInfo(e);
   const start = parseTime(e.time);
-  const end = e.endTime ? parseTime(e.endTime) : start+60;
+  let end = e.endTime ? parseTime(e.endTime) : start+60;
+  if (end != null && start != null && end <= start) end += 24 * 60;
+  end = Math.min(end == null ? start + 60 : end, HOUR_END * 60);
   const top = Math.max(0, minutesToY(start));
   const height = Math.max(22, minutesToY(end) - minutesToY(start));
   return `<div class="block ${isCompleted(e)?'completed':''}${si.cls}" style="--c:${s.color};top:${top}px;height:${height}px" onclick="showDetail('${escapeInlineJs(e.id)}');event.stopPropagation()" draggable="true" ondragstart="onEventDrag(event,'${escapeInlineJs(e.id)}')">
