@@ -227,6 +227,9 @@
     background: color-mix(in srgb, var(--c) 18%, white); border-left: 3px solid var(--c); font-weight: 600;
   }
   .allday-item.completed { opacity: .5; text-decoration: line-through; }
+  .allday-item.span, .mev.span { background: color-mix(in srgb, var(--c) 30%, white); }
+  .allday-item.span-mid, .allday-item.span-end, .mev.span-mid, .mev.span-end { border-left-style: dashed; }
+  .span-tag { font-size: 9px; color: var(--muted); font-weight: 500; margin-left: 3px; white-space: nowrap; }
   .more { font-size: 10px; color: var(--muted); padding: 2px 4px; cursor: pointer; }
 
   .month {
@@ -482,19 +485,21 @@
     <div class="modal-b">
       <div class="nl">
         <div class="fl" style="margin-bottom:6px">자연어로 추가</div>
-        <textarea id="nlInput" rows="2" placeholder="예: 내일 오후 3시 팀 회의 1시간 / 모레 종일 휴가"></textarea>
+        <textarea id="nlInput" rows="2" placeholder="예: 내일 오후 3시 팀 회의 1시간 / 12/1~12/13 여행"></textarea>
         <button class="ghost" style="margin-top:8px" onclick="parseNL()">파싱</button>
         <div id="nlParseResult" class="muted" style="margin-top:6px;display:none"></div>
       </div>
       <div class="fg"><label class="fl">제목 *</label><input class="fi" id="eventTitle" placeholder="무엇을 하나요?"></div>
       <div class="fg"><label class="fl">스페이스</label><div class="spaces-pick" id="spacePicker"></div></div>
       <div class="row">
-        <div class="fg"><label class="fl">날짜 *</label><input class="fi" type="date" id="eventDate"></div>
-        <div class="fg"><label class="fl">&nbsp;</label>
-          <label style="display:flex;gap:8px;align-items:center;min-height:36px;cursor:pointer">
-            <input type="checkbox" id="eventAllDay" onchange="toggleAllDayFields()"> 종일
-          </label>
-        </div>
+        <div class="fg"><label class="fl">시작 날짜 *</label><input class="fi" type="date" id="eventDate" onchange="onStartDateChange()"></div>
+        <div class="fg"><label class="fl">종료 날짜 <span style="font-weight:400">(기간 일정)</span></label><input class="fi" type="date" id="eventEndDate" onchange="updatePeriodHint()"></div>
+      </div>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:-4px">
+        <label style="display:flex;gap:8px;align-items:center;min-height:32px;cursor:pointer">
+          <input type="checkbox" id="eventAllDay" onchange="toggleAllDayFields()"> 종일
+        </label>
+        <span class="muted" id="periodHint"></span>
       </div>
       <div class="row" id="eventTimeRow">
         <div class="fg"><label class="fl">시작</label><input class="fi" type="time" id="eventTime" oninput="onTimedInput()"></div>
@@ -645,6 +650,7 @@ let completedIds = new Set();
 let completedMap = {};
 let completedMapUpdatedAt = 0;
 let supabaseHasCompleted = false;
+let supabaseHasEndDate = false;
 let supabaseHasSettings = null;
 let localStateUpdatedAt = 0;
 let spacesUpdatedAt = 0;
@@ -1165,6 +1171,7 @@ function isCompleted(e) {
 function allEvents() {
   return [...events, ...gcalEvents, ...icloudEvents].map(e => ({
     ...e, spaceId: e.spaceId || eventMeta[e.id]?.spaceId || 'personal', completed: isCompleted(e),
+    endDate: normalizedEndDate({ date: e.date, endDate: e.endDate ?? eventMeta[e.id]?.endDate }),
   }));
 }
 function visibleEvents() {
@@ -1223,12 +1230,61 @@ function _sbHeaders() {
   return { apikey: _sbKey, Authorization: `Bearer ${_sbKey}`, 'Content-Type': 'application/json', Prefer: 'return=representation' };
 }
 function _toFront(e) {
-  return { id:e.id, title:e.title, date:e.date, time:e.time, endTime:e.end_time, location:e.location, note:e.note, priority:['high','mid','low'].includes(e.priority)?e.priority:'mid', completed:!!e.completed };
+  return { id:e.id, title:e.title, date:e.date, time:e.time, endTime:e.end_time, endDate:e.end_date, location:e.location, note:e.note, priority:['high','mid','low'].includes(e.priority)?e.priority:'mid', completed:!!e.completed };
 }
 function _toDb(e) {
   const row = { id:e.id, title:e.title, date:e.date, time:e.time, end_time:e.endTime, location:e.location, note:e.note, priority:e.priority||'mid' };
   if (supabaseHasCompleted) row.completed = !!e.completed;
+  if (supabaseHasEndDate) row.end_date = normalizedEndDate(e);
   return row;
+}
+// events 테이블에 end_date 컬럼이 없으면 기간 종료일을 eventMeta에 보관한다.
+function rememberEndDate(id, e) {
+  if (!id) return;
+  const meta = { ...(eventMeta[id] || {}) };
+  if (supabaseHasEndDate) delete meta.endDate;
+  else meta.endDate = normalizedEndDate(e);
+  meta.updatedAt = Date.now();
+  eventMeta[id] = meta;
+}
+
+// ─── 기간(여러 날) 일정 헬퍼 ───────────────────────────────────────────────
+function normalizedEndDate(e) {
+  return e && e.endDate && e.date && e.endDate > e.date ? e.endDate : null;
+}
+function lastDateOf(e) { return normalizedEndDate(e) || e.date; }
+function occursOn(e, ds) { return !!e.date && e.date <= ds && ds <= lastDateOf(e); }
+// 목록·월간에 표시할 날인지. 자정을 넘기는 짧은 시간 일정은 시작일에만 보인다.
+function showsOn(e, ds) { return isMultiDay(e) ? occursOn(e, ds) : e.date === ds; }
+function dateDiffDays(a, b) {
+  return Math.round((new Date(b + 'T00:00:00') - new Date(a + 'T00:00:00')) / 86400000);
+}
+function shiftDateStr(ds, n) { return fmtDate(addDays(new Date(ds + 'T00:00:00'), n)); }
+// 여러 날에 걸친 일정인지. 자정을 살짝 넘기는 시간 일정(예: 22:00–01:00)은 시간표에 그대로 둔다.
+function isMultiDay(e) {
+  const end = normalizedEndDate(e);
+  if (!end) return false;
+  if (!e.time) return true;
+  if (dateDiffDays(e.date, end) === 1 && e.endTime && parseTime(e.endTime) <= parseTime(e.time)) return false;
+  return true;
+}
+function fmtMD(ds) { const d = new Date(ds + 'T00:00:00'); return `${d.getMonth()+1}/${d.getDate()}`; }
+function periodLabel(e) {
+  const end = normalizedEndDate(e);
+  if (!end) return '';
+  return `${fmtMD(e.date)}–${fmtMD(end)} · ${dateDiffDays(e.date, end) + 1}일`;
+}
+function spanClass(e, ds) {
+  if (!isMultiDay(e)) return '';
+  if (ds === e.date) return ' span span-start';
+  if (ds === lastDateOf(e)) return ' span span-end';
+  return ' span span-mid';
+}
+function spanTag(e, ds) {
+  if (!isMultiDay(e)) return '';
+  const total = dateDiffDays(e.date, lastDateOf(e)) + 1;
+  const nth = dateDiffDays(e.date, ds) + 1;
+  return `<span class="span-tag">${nth}/${total}일</span>`;
 }
 function updateSupabaseUI(connected) {
   const a = document.getElementById('sbConnected');
@@ -1268,6 +1324,8 @@ async function loadEvents() {
     if (!ready) { setSaveStatus('error', 'Supabase 미설정'); renderAll(); startAlarmChecker(); return; }
     const probe = await fetch(`${_sbUrl}/rest/v1/events?select=completed&limit=1`, { headers: _sbHeaders() });
     supabaseHasCompleted = probe.ok;
+    const probeEnd = await fetch(`${_sbUrl}/rest/v1/events?select=end_date&limit=1`, { headers: _sbHeaders() });
+    supabaseHasEndDate = probeEnd.ok;
     const res = await fetch(`${_sbUrl}/rest/v1/events?order=date.asc,time.asc`, { headers: _sbHeaders() });
     if (!res.ok) throw new Error(`Supabase ${res.status}: ${await res.text()}`);
     events = (await res.json()).map(_toFront);
@@ -1299,6 +1357,7 @@ async function apiCreate(event) {
     saved.spaceId = event.spaceId;
     events.push(saved);
     if (event.spaceId) eventMeta[saved.id] = { ...(eventMeta[saved.id]||{}), spaceId: event.spaceId, updatedAt: Date.now() };
+    rememberEndDate(saved.id, event);
     persistLocal();
     persistEventMetaNow();
     setSaveStatus('ok', `${events.length}개 일정`);
@@ -1315,6 +1374,7 @@ async function apiUpdate(id, event) {
     const idx = events.findIndex(e => e.id === id);
     if (idx >= 0) events[idx] = saved;
     if (event.spaceId) eventMeta[id] = { ...(eventMeta[id]||{}), spaceId: event.spaceId, updatedAt: Date.now() };
+    rememberEndDate(id, event);
     persistLocal();
     persistEventMetaNow();
     setSaveStatus('ok', `${events.length}개 일정`);
@@ -1352,6 +1412,33 @@ function nlParse(text) {
     targetDate=new Date(); targetDate.setDate(targetDate.getDate()+diff);
     title=title.replace(dayMatch[0],'').trim();
   }
+  // 날짜 / 기간: "12/1~12/13", "12.1-12.13", "12월 1일 ~ 13일", "12/25"
+  let endDate = null;
+  const mkDate = (mo, d, base) => {
+    const y = base ? base.getFullYear() : now.getFullYear();
+    return new Date(y, mo - 1, d);
+  };
+  const rangeSlash = text.match(/(\d{1,2})\s*[\/.]\s*(\d{1,2})\s*(?:일)?\s*[~∼〜\-–]\s*(?:(\d{1,2})\s*[\/.]\s*)?(\d{1,2})(?:\s*일)?(?!\s*[시분])/);
+  const rangeKo = text.match(/(\d{1,2})\s*월\s*(\d{1,2})\s*일?\s*[~∼〜\-–부터]+\s*(?:(\d{1,2})\s*월\s*)?(\d{1,2})\s*일(?:\s*까지)?/);
+  const singleDate = text.match(/(?<![\d:])(\d{1,2})\s*[\/.]\s*(\d{1,2})(?![\d:]|\s*[시분])|(\d{1,2})\s*월\s*(\d{1,2})\s*일/);
+  const range = rangeKo || rangeSlash;
+  if (range) {
+    const sm = +range[1], sd = +range[2], em = range[3] ? +range[3] : sm, ed = +range[4];
+    const start = mkDate(sm, sd);
+    let end = mkDate(em, ed, start);
+    if (end < start) end = new Date(start.getFullYear() + 1, em - 1, ed);
+    if (sm >= 1 && sm <= 12 && em >= 1 && em <= 12 && sd >= 1 && sd <= 31 && ed >= 1 && ed <= 31) {
+      targetDate = start;
+      endDate = end > start ? fmtDate(end) : null;
+      title = title.replace(range[0], '').trim();
+    }
+  } else if (singleDate) {
+    const mo = +(singleDate[1] || singleDate[3]), d = +(singleDate[2] || singleDate[4]);
+    if (mo >= 1 && mo <= 12 && d >= 1 && d <= 31) {
+      targetDate = mkDate(mo, d);
+      title = title.replace(singleDate[0], '').trim();
+    }
+  }
   const afPm=text.match(/오후\s*(\d+)시(?:\s*(\d+)분)?/);
   const am=text.match(/오전\s*(\d+)시(?:\s*(\d+)분)?/);
   const h24=text.match(/(\d{1,2})시(?:\s*(\d+)분)?/);
@@ -1366,8 +1453,8 @@ function nlParse(text) {
     endTimeStr=fmtTime(Math.floor(tot/60)%24,tot%60);
     title=title.replace(dur[0],'').trim();
   }
-  title = title.replace(/\s+/g,' ').trim() || '새 일정';
-  return { title, date: fmtDate(targetDate), time: timeStr, endTime: endTimeStr };
+  title = title.replace(/^(까지|부터)\s*/, '').replace(/\s+/g,' ').trim() || '새 일정';
+  return { title, date: fmtDate(targetDate), endDate, time: timeStr, endTime: endTimeStr, hasDate: !!(range || singleDate) };
 }
 function parseNL() {
   const result = nlParse(document.getElementById('nlInput').value);
@@ -1375,12 +1462,14 @@ function parseNL() {
   if (!result) { resDiv.style.display='block'; resDiv.textContent='파싱 실패'; return; }
   document.getElementById('eventTitle').value = result.title;
   if (result.date) document.getElementById('eventDate').value = result.date;
+  document.getElementById('eventEndDate').value = result.endDate || '';
   if (result.time) document.getElementById('eventTime').value = result.time;
   if (result.endTime) document.getElementById('eventEndTime').value = result.endTime;
   setAllDay(!result.time);
+  updatePeriodHint();
   selectPriority(classifyPriority(result.title));
   resDiv.style.display='block';
-  resDiv.textContent = `${result.title} · ${result.date} ${result.time || '종일'}`;
+  resDiv.textContent = `${result.title} · ${result.date}${result.endDate ? ' ~ ' + result.endDate : ''} ${result.time || '종일'}`;
 }
 
 function renderSpaces() {
@@ -1458,7 +1547,7 @@ function onCaptureKey(e) {
     persistNotesNow();
   } else {
     const parsed = nlParse(title);
-    if (parsed.time || /오늘|내일|모레|요일/.test(title)) {
+    if (parsed.time || parsed.hasDate || /오늘|내일|모레|요일/.test(title)) {
       saveQuickBlock(parsed);
     } else {
       inbox.unshift({ id: uid(), title, spaceId: activeSpaceId || selectedSpaceId, completed: false, createdAt: Date.now() });
@@ -1469,7 +1558,7 @@ function onCaptureKey(e) {
 }
 async function saveQuickBlock(parsed) {
   try {
-    await apiCreate({ id: uid(), title: parsed.title, date: parsed.date, time: parsed.time, endTime: parsed.endTime, location:null, note:null, priority: classifyPriority(parsed.title), spaceId: selectedSpaceId, completed:false });
+    await apiCreate({ id: uid(), title: parsed.title, date: parsed.date, endDate: parsed.endDate || null, time: parsed.time, endTime: parsed.endTime, location:null, note:null, priority: classifyPriority(parsed.title), spaceId: selectedSpaceId, completed:false });
     showToast('캘린더에 블록을 만들었습니다');
   } catch(err) { showToast('저장 실패: '+err.message); }
 }
@@ -1479,7 +1568,7 @@ function renderPanel() {
   const zero = document.getElementById('todayZero');
   if (panelMode === 'today') {
     const ds = today();
-    const todayEv = visibleEvents().filter(e => e.date === ds);
+    const todayEv = visibleEvents().filter(e => showsOn(e, ds));
     const done = todayEv.filter(isCompleted).length;
     const pct = todayEv.length ? Math.round(done/todayEv.length*100) : 0;
     zero.style.display = '';
@@ -1510,7 +1599,7 @@ function taskHtml(e) {
   const s = itemSpace(e);
   return `<div class="task ${isCompleted(e)?'completed':''}" onclick="showDetail('${escapeInlineJs(e.id)}')">
     <input class="task-check" type="checkbox" ${isCompleted(e)?'checked':''} onclick="event.stopPropagation()" onchange="toggleCompleted('${escapeInlineJs(e.id)}', this.checked)">
-    <div class="task-body"><div class="task-title">${escapeHtml(e.title)}</div><div class="task-meta"><span class="chip" style="--c:${s.color}"></span>${e.time ? escapeHtml(e.time)+(e.endTime?'–'+escapeHtml(e.endTime):'') : '종일'}</div></div>
+    <div class="task-body"><div class="task-title">${escapeHtml(e.title)}</div><div class="task-meta"><span class="chip" style="--c:${s.color}"></span>${isMultiDay(e) ? escapeHtml(periodLabel(e)) : e.time ? escapeHtml(e.time)+(e.endTime?'–'+escapeHtml(e.endTime):'') : '종일'}</div></div>
   </div>`;
 }
 function addNoteItem(title) {
@@ -1590,11 +1679,14 @@ function renderCalendar() {
   html += `</div><div class="allday" style="grid-template-columns:${grid}"><div class="allday-label">종일</div>`;
   dates.forEach(d => {
     const ds=fmtDate(d);
-    let items = visibleEvents().filter(e => e.date===ds && !e.time);
+    // 종일 일정 + 여러 날에 걸친 기간 일정은 종일 줄에 매일 표시한다.
+    let items = visibleEvents()
+      .filter(e => showsOn(e, ds) && (!e.time || isMultiDay(e)))
+      .sort((a, b) => (isMultiDay(b) - isMultiDay(a)) || a.date.localeCompare(b.date));
     const key = ds; const collapsed = !allDayExpanded[key] && items.length>2;
     const shown = collapsed ? items.slice(0,2) : items;
     html += `<div class="allday-cell" ondragover="allowDrop(event)" ondrop="dropInbox(event,'${ds}',null)">`;
-    shown.forEach(e => html += alldayChip(e));
+    shown.forEach(e => html += alldayChip(e, ds));
     if (collapsed) html += `<div class="more" onclick="allDayExpanded['${key}']=true;renderCalendar()">+${items.length-2}</div>`;
     html += `</div>`;
   });
@@ -1606,18 +1698,19 @@ function renderCalendar() {
     for (let h=HOUR_START;h<HOUR_END;h++) {
       html += `<div class="slot" data-date="${ds}" data-hour="${h}" onclick="openAddModalWithDate('${ds}','${fmtTime(h,0)}')"></div>`;
     }
-    visibleEvents().filter(e => e.date===ds && e.time).forEach(e => html += timedBlock(e));
+    visibleEvents().filter(e => e.date===ds && e.time && !isMultiDay(e)).forEach(e => html += timedBlock(e));
     html += `</div>`;
   });
   html += `</div></div>`;
   wrap.innerHTML = html;
 }
 function timeLabel(h){ return h===0?'': (h<12? h+'am' : h===12? '12pm' : (h-12)+'pm'); }
-function alldayChip(e) {
+function alldayChip(e, ds) {
   const s=itemSpace(e), si=sourceInfo(e);
-  return `<div class="allday-item ${isCompleted(e)?'completed':''}" style="--c:${s.color}" onclick="showDetail('${escapeInlineJs(e.id)}');event.stopPropagation()">
+  const tip = isMultiDay(e) ? ` title="${escapeHtml(e.title)} · ${escapeHtml(periodLabel(e))}"` : '';
+  return `<div class="allday-item ${isCompleted(e)?'completed':''}${spanClass(e, ds)}" style="--c:${s.color}"${tip} onclick="showDetail('${escapeInlineJs(e.id)}');event.stopPropagation()">
     <input type="checkbox" ${isCompleted(e)?'checked':''} onclick="event.stopPropagation()" onchange="toggleCompleted('${escapeInlineJs(e.id)}', this.checked)">
-    <span>${escapeHtml(e.title)}${si.badge}</span></div>`;
+    <span>${escapeHtml(e.title)}${si.badge}${spanTag(e, ds)}</span></div>`;
 }
 function timedBlock(e) {
   const s=itemSpace(e), si=sourceInfo(e);
@@ -1640,9 +1733,14 @@ function renderMonth(wrap) {
   for(let i=0;i<startDow;i++){ const d=new Date(y,m,1-startDow+i); html+=`<div class="mday other"><div class="dnum">${d.getDate()}</div></div>`; }
   for(let d=1;d<=last.getDate();d++){
     const ds=fmtDate(new Date(y,m,d));
-    const evts=visibleEvents().filter(e=>e.date===ds);
+    const evts=visibleEvents().filter(e=>showsOn(e, ds))
+      .sort((a, b) => (isMultiDay(b) - isMultiDay(a)) || a.date.localeCompare(b.date) || (a.time||'').localeCompare(b.time||''));
     html+=`<div class="mday ${ds===ts?'is-today':''}" onclick="openAddModalWithDate('${ds}')"><div class="dnum">${d}</div>`;
-    evts.slice(0,3).forEach(e=>{ const s=itemSpace(e); html+=`<div class="mev ${isCompleted(e)?'completed':''}" style="--c:${s.color}" onclick="showDetail('${escapeInlineJs(e.id)}');event.stopPropagation()">${e.time?escapeHtml(e.time)+' ':''}${escapeHtml(e.title)}</div>`; });
+    evts.slice(0,3).forEach(e=>{
+      const s=itemSpace(e), multi=isMultiDay(e);
+      const showTime = e.time && (!multi || ds===e.date);
+      html+=`<div class="mev ${isCompleted(e)?'completed':''}${spanClass(e, ds)}" style="--c:${s.color}"${multi?` title="${escapeHtml(e.title)} · ${escapeHtml(periodLabel(e))}"`:''} onclick="showDetail('${escapeInlineJs(e.id)}');event.stopPropagation()">${showTime?escapeHtml(e.time)+' ':''}${escapeHtml(e.title)}</div>`;
+    });
     if (evts.length>3) html+=`<div class="more">+${evts.length-3}</div>`;
     html+='</div>';
   }
@@ -1673,7 +1771,8 @@ async function dropOnDay(e, dateStr) {
     const start = parseTime(timeStr);
     const end = start + (dur>0?dur:60);
     try {
-      await apiUpdate(eventId, { ...ev, date: dateStr, time: timeStr, endTime: fmtTime(Math.floor(end/60)%24, end%60) });
+      const span = normalizedEndDate(ev) ? dateDiffDays(ev.date, ev.endDate) : 0;
+      await apiUpdate(eventId, { ...ev, date: dateStr, endDate: span ? shiftDateStr(dateStr, span) : null, time: timeStr, endTime: fmtTime(Math.floor(end/60)%24, end%60) });
       renderAll();
     } catch(err) { showToast('이동 실패: '+err.message); }
   }
@@ -1699,13 +1798,14 @@ function openAddModal() {
   document.getElementById('modalTitle').textContent='시간 블록';
   document.getElementById('eventTitle').value='';
   document.getElementById('eventDate').value=fmtDate(currentDate);
+  document.getElementById('eventEndDate').value='';
   document.getElementById('eventTime').value='';
   document.getElementById('eventEndTime').value='';
   document.getElementById('eventLocation').value='';
   document.getElementById('eventNote').value='';
   document.getElementById('nlInput').value='';
   document.getElementById('nlParseResult').style.display='none';
-  setAllDay(false); selectPriority('mid'); renderSpacePicker();
+  setAllDay(false); selectPriority('mid'); renderSpacePicker(); updatePeriodHint();
   const stg = document.getElementById('saveTargetGroup');
   if (stg) {
     stg.style.display = (gcalAuthenticated || icloudConnected) ? '' : 'none';
@@ -1720,6 +1820,7 @@ function openAddModal() {
 function openAddModalWithDate(dateStr, timeStr){
   openAddModal();
   document.getElementById('eventDate').value=dateStr;
+  onStartDateChange();
   if (timeStr) {
     setAllDay(false);
     document.getElementById('eventTime').value=timeStr;
@@ -1738,6 +1839,24 @@ function toggleAllDayFields(){
   else row.classList.remove('time-fields-disabled');
 }
 function setAllDay(on){ document.getElementById('eventAllDay').checked=!!on; toggleAllDayFields(); }
+function onStartDateChange(){
+  const start=document.getElementById('eventDate').value;
+  const endEl=document.getElementById('eventEndDate');
+  endEl.min = start || '';
+  if (endEl.value && start && endEl.value < start) endEl.value = '';
+  updatePeriodHint();
+}
+function updatePeriodHint(){
+  const start=document.getElementById('eventDate').value;
+  const endEl=document.getElementById('eventEndDate');
+  const hint=document.getElementById('periodHint');
+  endEl.min = start || '';
+  const end=endEl.value;
+  if (!hint) return;
+  if (start && end && end > start) hint.textContent = `${fmtMD(start)} ~ ${fmtMD(end)} · ${dateDiffDays(start, end) + 1}일간`;
+  else if (start && end && end < start) hint.textContent = '종료 날짜가 시작보다 빠릅니다';
+  else hint.textContent = '하루 일정';
+}
 function onTimedInput(){ if(document.getElementById('eventTime').value||document.getElementById('eventEndTime').value){ document.getElementById('eventAllDay').checked=false; document.getElementById('eventTimeRow').classList.remove('time-fields-disabled'); } }
 
 async function saveEvent(){
@@ -1745,13 +1864,16 @@ async function saveEvent(){
   const date=document.getElementById('eventDate').value;
   if(!title){ showToast('제목을 입력해 주세요'); return; }
   if(!date){ showToast('날짜를 선택해 주세요'); return; }
+  const endDateRaw=document.getElementById('eventEndDate').value||null;
+  if(endDateRaw && endDateRaw<date){ showToast('종료 날짜는 시작 날짜와 같거나 이후여야 합니다'); return; }
+  const endDate = endDateRaw && endDateRaw>date ? endDateRaw : null;
   const allDay=document.getElementById('eventAllDay').checked;
   const time=allDay?null:(document.getElementById('eventTime').value||null);
   const endTime=allDay?null:(document.getElementById('eventEndTime').value||null);
   const saveBtn=document.getElementById('saveBtn');
   saveBtn.disabled=true; saveBtn.textContent='저장 중…';
   try {
-    const evt={ id: editingEventId||uid(), title, date, time, endTime,
+    const evt={ id: editingEventId||uid(), title, date, endDate, time, endTime,
       location: document.getElementById('eventLocation').value.trim()||null,
       note: document.getElementById('eventNote').value.trim()||null,
       priority: selectedPriority, spaceId: selectedSpaceId,
@@ -1817,7 +1939,14 @@ function showDetail(id){
   const d=new Date(e.date+'T00:00:00');
   const done=isCompleted(e);
   let body=`<label class="complete-row"><input type="checkbox" ${done?'checked':''} onchange="toggleCompleted('${escapeInlineJs(e.id)}', this.checked)"> ${done?'완료된 블록':'완료로 표시'}</label>`;
-  body+=`<div class="detail-row"><div>📅</div><div><div class="muted">날짜</div>${d.getFullYear()}년 ${d.getMonth()+1}월 ${d.getDate()}일 (${DAYS_KO[d.getDay()]})</div></div>`;
+  const endDs=normalizedEndDate(e);
+  const fmtKo=(x)=>`${x.getFullYear()}년 ${x.getMonth()+1}월 ${x.getDate()}일 (${DAYS_KO[x.getDay()]})`;
+  if (endDs) {
+    const ed=new Date(endDs+'T00:00:00');
+    body+=`<div class="detail-row"><div>📅</div><div><div class="muted">기간 · ${dateDiffDays(e.date, endDs)+1}일</div>${fmtKo(d)} ~ ${fmtKo(ed)}</div></div>`;
+  } else {
+    body+=`<div class="detail-row"><div>📅</div><div><div class="muted">날짜</div>${fmtKo(d)}</div></div>`;
+  }
   body+=`<div class="detail-row"><div>🕐</div><div><div class="muted">시간</div>${e.time?escapeHtml(e.time)+(e.endTime?' – '+escapeHtml(e.endTime):''):'종일'}</div></div>`;
   body+=`<div class="detail-row"><div><span class="chip" style="--c:${s.color};width:10px;height:10px"></span></div><div><div class="muted">스페이스</div>${escapeHtml(s.name)}</div></div>`;
   if (e.location) body+=`<div class="detail-row"><div>🔗</div><div><div class="muted">장소 / 링크</div>${escapeHtml(e.location)}</div></div>`;
@@ -1850,6 +1979,8 @@ function editCurrentEvent(){
   document.getElementById('modalTitle').textContent='블록 수정';
   document.getElementById('eventTitle').value=e.title;
   document.getElementById('eventDate').value=e.date;
+  document.getElementById('eventEndDate').value=normalizedEndDate(e)||'';
+  updatePeriodHint();
   document.getElementById('eventTime').value=e.time||'';
   document.getElementById('eventEndTime').value=e.endTime||'';
   document.getElementById('eventLocation').value=e.location||'';

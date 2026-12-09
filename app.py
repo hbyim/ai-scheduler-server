@@ -44,7 +44,7 @@ def check_config():
     return True, url, key, 'ok'
 
 def to_db(e):
-    return {
+    row = {
         'id':       e.get('id'),
         'title':    e.get('title'),
         'date':     e.get('date'),
@@ -54,6 +54,10 @@ def to_db(e):
         'note':     e.get('note'),
         'priority': e.get('priority', 'mid'),
     }
+    # 기간 일정 종료일 (end_date 컬럼). 프론트가 값을 보낼 때만 기록한다.
+    if 'endDate' in e:
+        row['end_date'] = e.get('endDate') or None
+    return row
 
 def to_front(e):
     return {
@@ -62,6 +66,7 @@ def to_front(e):
         'date':     e.get('date'),
         'time':     e.get('time'),
         'endTime':  e.get('end_time'),
+        'endDate':  e.get('end_date'),
         'location': e.get('location'),
         'note':     e.get('note'),
         'priority': e.get('priority', 'mid'),
@@ -154,12 +159,20 @@ def gcal_to_app(ev):
     else:
         date = start.get('date', '')
         time = None
+    end_date = None
     if 'dateTime' in end:
         et_str = re.sub(r'[+-]\d{2}:\d{2}$', '', end['dateTime'])
         et       = datetime.fromisoformat(et_str)
         end_time = et.strftime('%H:%M')
+        end_date = et.strftime('%Y-%m-%d')
     else:
         end_time = None
+        if end.get('date'):
+            # 종일 일정의 end.date는 다음 날(배타적)이므로 하루를 뺀다.
+            end_date = (datetime.strptime(end['date'], '%Y-%m-%d')
+                        - timedelta(days=1)).strftime('%Y-%m-%d')
+    if not end_date or end_date <= date:
+        end_date = None
     return {
         'id':       'gcal_' + ev['id'],
         'gcalId':   ev['id'],
@@ -167,6 +180,7 @@ def gcal_to_app(ev):
         'date':     date,
         'time':     time,
         'endTime':  end_time,
+        'endDate':  end_date,
         'location': ev.get('location') or None,
         'note':     ev.get('description') or None,
         'priority': 'mid',
@@ -177,16 +191,25 @@ def app_to_gcal(data):
     date     = data.get('date', '')
     time     = data.get('time')
     end_time = data.get('endTime')
+    end_date = data.get('endDate') or date
+    if end_date < date:
+        end_date = date
     if time:
         start = {'dateTime': f'{date}T{time}:00', 'timeZone': TIMEZONE}
         if end_time:
-            end = {'dateTime': f'{date}T{end_time}:00', 'timeZone': TIMEZONE}
+            st = datetime.strptime(f'{date}T{time}', '%Y-%m-%dT%H:%M')
+            et = datetime.strptime(f'{end_date}T{end_time}', '%Y-%m-%dT%H:%M')
+            if et <= st:
+                et += timedelta(days=1)
+            end = {'dateTime': et.strftime('%Y-%m-%dT%H:%M:00'), 'timeZone': TIMEZONE}
         else:
-            dt  = datetime.strptime(f'{date}T{time}', '%Y-%m-%dT%H:%M')
-            end = {'dateTime': (dt + timedelta(hours=1)).strftime('%Y-%m-%dT%H:%M:00'),
+            dt  = datetime.strptime(f'{end_date}T{time}', '%Y-%m-%dT%H:%M')
+            if end_date == date:
+                dt += timedelta(hours=1)
+            end = {'dateTime': dt.strftime('%Y-%m-%dT%H:%M:00'),
                    'timeZone': TIMEZONE}
     else:
-        dt    = datetime.strptime(date, '%Y-%m-%d')
+        dt    = datetime.strptime(end_date, '%Y-%m-%d')
         start = {'date': date}
         end   = {'date': (dt + timedelta(days=1)).strftime('%Y-%m-%d')}
     return {
@@ -239,15 +262,23 @@ def ical_event_to_app(component):
     end = component.decoded('dtend') if end_prop is not None else None
     all_day = isinstance(start, date_type) and not isinstance(start, datetime)
 
+    end_date = None
     if all_day:
         event_date = start.strftime('%Y-%m-%d')
         event_time = None
         end_time = None
+        if end is not None:
+            # 종일 일정의 DTEND는 배타적이므로 하루를 뺀다.
+            end_date = (end - timedelta(days=1)).strftime('%Y-%m-%d')
     else:
         local_start = _to_local_datetime(start)
         event_date = local_start.strftime('%Y-%m-%d')
         event_time = local_start.strftime('%H:%M')
-        end_time = _to_local_datetime(end).strftime('%H:%M') if end else None
+        local_end = _to_local_datetime(end) if end else None
+        end_time = local_end.strftime('%H:%M') if local_end else None
+        end_date = local_end.strftime('%Y-%m-%d') if local_end else None
+    if not end_date or end_date <= event_date:
+        end_date = None
 
     return {
         'id':        'icloud_' + uid,
@@ -256,6 +287,7 @@ def ical_event_to_app(component):
         'date':      event_date,
         'time':      event_time,
         'endTime':   end_time,
+        'endDate':   end_date,
         'location':  _ical_value(component, 'location') or None,
         'note':      _ical_value(component, 'description') or None,
         'priority':  'mid',
@@ -282,24 +314,32 @@ def app_to_ical(data, uid=None):
     event_date = datetime.strptime(data['date'], '%Y-%m-%d')
     event_time = data.get('time')
     end_time = data.get('endTime')
+    end_date_str = data.get('endDate') or data['date']
+    if end_date_str < data['date']:
+        end_date_str = data['date']
     if event_time:
         start = datetime.strptime(
             f"{data['date']}T{event_time}", '%Y-%m-%dT%H:%M'
         ).replace(tzinfo=LOCAL_TZ)
         if end_time:
             end = datetime.strptime(
-                f"{data['date']}T{end_time}", '%Y-%m-%dT%H:%M'
+                f"{end_date_str}T{end_time}", '%Y-%m-%dT%H:%M'
             ).replace(tzinfo=LOCAL_TZ)
             if end <= start:
                 end += timedelta(days=1)
+        elif end_date_str != data['date']:
+            end = datetime.strptime(
+                f"{end_date_str}T{event_time}", '%Y-%m-%dT%H:%M'
+            ).replace(tzinfo=LOCAL_TZ)
         else:
             end = start + timedelta(hours=1)
         event.add('dtstart', start)
         event.add('dtend', end)
     else:
         start_date = event_date.date()
+        last_date = datetime.strptime(end_date_str, '%Y-%m-%d').date()
         event.add('dtstart', start_date)
-        event.add('dtend', start_date + timedelta(days=1))
+        event.add('dtend', last_date + timedelta(days=1))
 
     event.add('dtstamp', datetime.now(timezone.utc))
     calendar_data.add_component(event)

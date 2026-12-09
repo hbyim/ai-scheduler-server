@@ -276,6 +276,10 @@ function parseEvents(ics) {
       const end = parseIcsDate(readIcsProperty(block, 'DTEND'));
       if (!uid || !start.date) return null;
 
+      // 종일 일정의 DTEND는 배타적이므로 하루를 빼서 마지막 날을 구한다.
+      let endDate = end.date ? (start.allDay ? addDays(end.date, -1) : end.date) : null;
+      if (!endDate || endDate <= start.date) endDate = null;
+
       return {
         id: `icloud_${uid}`,
         icloudId: uid,
@@ -283,6 +287,7 @@ function parseEvents(ics) {
         date: start.date,
         time: start.time,
         endTime: start.allDay ? null : end.time,
+        endDate,
         location: unescapeIcs(readIcsProperty(block, 'LOCATION')?.value || '') || null,
         note: unescapeIcs(readIcsProperty(block, 'DESCRIPTION')?.value || '') || null,
         priority: 'mid',
@@ -329,16 +334,18 @@ function buildEditableEventLines(data, uid, sequence = 0) {
   if (data.note) lines.push(`DESCRIPTION:${escapeIcs(data.note)}`);
   if (data.spaceId) lines.push(`X-YIM-SPACE-ID:${escapeIcs(data.spaceId)}`);
 
+  const lastDate = data.endDate && data.endDate > data.date ? data.endDate : data.date;
   if (data.time) {
     const startMinutes = Number(data.time.slice(0, 2)) * 60 + Number(data.time.slice(3, 5));
-    const endTime = data.endTime || `${String((Number(data.time.slice(0, 2)) + 1) % 24).padStart(2, '0')}:${data.time.slice(3, 5)}`;
+    const endTime = data.endTime
+      || (lastDate !== data.date ? data.time : `${String((Number(data.time.slice(0, 2)) + 1) % 24).padStart(2, '0')}:${data.time.slice(3, 5)}`);
     const endMinutes = Number(endTime.slice(0, 2)) * 60 + Number(endTime.slice(3, 5));
-    const endDate = endMinutes <= startMinutes ? addDays(data.date, 1) : data.date;
+    const endDate = lastDate === data.date && endMinutes <= startMinutes ? addDays(data.date, 1) : lastDate;
     lines.push(`DTSTART;TZID=${TIMEZONE}:${compactLocal(data.date, data.time)}`);
     lines.push(`DTEND;TZID=${TIMEZONE}:${compactLocal(endDate, endTime)}`);
   } else {
     lines.push(`DTSTART;VALUE=DATE:${compactLocal(data.date)}`);
-    lines.push(`DTEND;VALUE=DATE:${compactLocal(addDays(data.date, 1))}`);
+    lines.push(`DTEND;VALUE=DATE:${compactLocal(addDays(lastDate, 1))}`);
   }
 
   return lines;

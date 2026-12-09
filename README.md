@@ -29,6 +29,7 @@ create table events (
   date      text not null,
   time      text,
   end_time  text,
+  end_date  text,      -- 기간 일정의 마지막 날 (예: 2026-12-13), 하루 일정이면 null
   location  text,
   note      text,
   priority  text default 'mid',
@@ -41,11 +42,16 @@ alter table events enable row level security;
 create policy "allow all" on events for all using (true) with check (true);
 ```
 
-이미 테이블이 있다면 완료 여부 컬럼만 추가합니다.
+이미 테이블이 있다면 완료 여부 컬럼과 기간(종료 날짜) 컬럼만 추가합니다.
 
 ```sql
 alter table events add column if not exists completed boolean default false;
+alter table events add column if not exists end_date text;
 ```
+
+> `end_date` 컬럼을 아직 추가하지 않았어도 기간 일정은 동작합니다. 이 경우 앱이 종료 날짜를
+> `settings` 테이블의 일정 메타데이터(`app_event_meta`)에 대신 저장합니다. 컬럼을 추가하면 이후
+> 저장·수정하는 일정부터 `end_date` 컬럼에 기록됩니다.
 
 ### 1-3. API 키 확인
 1. 좌측 메뉴 **Project Settings** → **API** 클릭

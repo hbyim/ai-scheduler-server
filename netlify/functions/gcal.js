@@ -96,6 +96,11 @@ function normalizeRoute(path = '') {
 }
 
 function pad(n) { return String(n).padStart(2, '0'); }
+function toMinutes(t) { const [h, m] = t.split(':').map(Number); return h * 60 + m; }
+function shiftDate(dateString, days) {
+  const [y, m, d] = dateString.split('-').map(Number);
+  return new Date(Date.UTC(y, m - 1, d + days)).toISOString().slice(0, 10);
+}
 
 function gcalToApp(ev) {
   const start = ev.start || {};
@@ -110,10 +115,16 @@ function gcalToApp(ev) {
   } else {
     date = start.date || '';
   }
+  let endDate = null;
   if (end.dateTime) {
     const dt = new Date(end.dateTime);
     endTime = `${pad(dt.getHours())}:${pad(dt.getMinutes())}`;
+    endDate = `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())}`;
+  } else if (end.date) {
+    // 종일 일정의 end.date는 배타적(다음 날)이므로 하루를 뺀다.
+    endDate = shiftDate(end.date, -1);
   }
+  if (!endDate || endDate <= date) endDate = null;
   return {
     id: `gcal_${ev.id}`,
     gcalId: ev.id,
@@ -121,6 +132,7 @@ function gcalToApp(ev) {
     date,
     time,
     endTime,
+    endDate,
     location: ev.location || null,
     note: ev.description || null,
     priority: 'mid',
@@ -133,25 +145,29 @@ function appToGcal(data) {
   const date = data.date || '';
   const time = data.time;
   const endTime = data.endTime;
+  const endDate = data.endDate && data.endDate > date ? data.endDate : date;
   let start;
   let end;
   if (time) {
     start = { dateTime: `${date}T${time}:00`, timeZone: TIMEZONE };
+    const startMin = toMinutes(time);
     if (endTime) {
-      end = { dateTime: `${date}T${endTime}:00`, timeZone: TIMEZONE };
+      // 같은 날인데 종료가 시작보다 이르면 자정을 넘긴 일정으로 본다.
+      const lastDate = endDate === date && toMinutes(endTime) <= startMin ? shiftDate(date, 1) : endDate;
+      end = { dateTime: `${lastDate}T${endTime}:00`, timeZone: TIMEZONE };
+    } else if (endDate !== date) {
+      end = { dateTime: `${endDate}T${time}:00`, timeZone: TIMEZONE };
     } else {
-      const [h, m] = time.split(':').map(Number);
-      const tot = (h * 60 + m + 60) % (24 * 60);
+      const tot = startMin + 60;
+      const lastDate = tot >= 24 * 60 ? shiftDate(date, 1) : date;
       end = {
-        dateTime: `${date}T${pad(Math.floor(tot / 60))}:${pad(tot % 60)}:00`,
+        dateTime: `${lastDate}T${pad(Math.floor(tot / 60) % 24)}:${pad(tot % 60)}:00`,
         timeZone: TIMEZONE,
       };
     }
   } else {
     start = { date };
-    const next = new Date(`${date}T00:00:00`);
-    next.setDate(next.getDate() + 1);
-    end = { date: `${next.getFullYear()}-${pad(next.getMonth() + 1)}-${pad(next.getDate())}` };
+    end = { date: shiftDate(endDate, 1) };
   }
   const body = {
     summary: data.title || '',
