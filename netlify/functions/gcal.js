@@ -110,7 +110,9 @@ function parseStored(raw) {
 async function loadOauth() {
   const stored = parseStored(await settingGet('google_oauth'));
   return {
-    client_id: String(stored.client_id || process.env.GOOGLE_CLIENT_ID || '').trim(),
+    // 환경변수가 있으면 우선한다. DB에 옛 클라이언트 ID가 남아 있어도
+    // 새 프로젝트의 ID/secret 쌍이 어긋나지 않게 하기 위함이다.
+    client_id: String(process.env.GOOGLE_CLIENT_ID || stored.client_id || '').trim(),
     // 보안: client secret은 환경변수에서만 읽는다. DB(settings)에 저장된
     // 기존 secret 폴백은 제거했다. 따라서 Netlify 환경변수
     // GOOGLE_CLIENT_SECRET가 설정되어 있지 않으면 Google 연동이 끊긴다.
