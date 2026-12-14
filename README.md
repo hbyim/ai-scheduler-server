@@ -1,12 +1,31 @@
 # AI 일정관리 앱 — 배포 가이드
 
-## 전체 흐름
+## 전체 흐름 (Netlify 단일 경로)
+
+Phase 1 구조 통일부터 배포 경로는 **Netlify 하나**로 통일됐다.
 
 ```
-[브라우저] ←→ [Render.com Flask 서버] ←→ [Supabase PostgreSQL DB]
+[브라우저 PWA (static/)]
+   ├─ Supabase REST 직접 호출 (일정·설정 데이터)
+   ├─ /.netlify/functions/config  → Supabase 연결 정보 (/api/config)
+   ├─ /.netlify/functions/gcal    → Google Calendar 프록시 (/api/gcal/*, /api/auth/*)
+   └─ /.netlify/functions/icloud  → iCloud CalDAV 프록시 (/api/icloud/*)
+[Supabase PostgreSQL DB]
 ```
 
-서버가 재시작되어도 일정 데이터는 Supabase DB에 안전하게 보관됩니다.
+- GitHub `main`에 푸시하면 Netlify가 자동으로 재배포한다.
+- 서버가 재시작되어도 일정 데이터는 Supabase DB에 보관된다.
+
+### 레거시 경로 (유지보수 중단)
+
+아래 경로는 더 이상 사용하지 않으며, 파일 삭제는 다음 단계에서 진행한다.
+새 기능·보안 수정은 Netlify JS 함수에만 반영한다.
+
+| 경로 | 상태 |
+|---|---|
+| `app.py` + `render.yaml` (Render Flask) | DEPRECATED |
+| 루트 `index.html` (GitHub Pages 로더) | DEPRECATED |
+| `netlify/functions/api.py` (Python 함수) | 폐기. `/api/*` catch-all 리다이렉트 제거됨 |
 
 ---
 
@@ -18,9 +37,12 @@
 3. Project name: `ai-scheduler`, 비밀번호 설정, 리전: `Northeast Asia (Seoul)` 선택
 4. **Create new project** → 약 1분 대기
 
-### 1-2. 테이블 생성
-1. 좌측 메뉴 **SQL Editor** 클릭
-2. 아래 SQL을 복사해서 붙여넣기 후 **Run** 클릭
+### 1-2. 테이블 생성 (현재 앱 기준)
+
+현재 앱은 `events`와 `settings` 테이블을 사용한다. 새 데이터 모델
+(profiles/spaces/tasks/app_events/oauth_tokens)과 사용자별 RLS로의 전환은
+`supabase/migrations/001_auth_and_rls.sql`에 준비되어 있으나 **아직 적용 전**이다.
+적용 전에는 아래 기존 스키마를 그대로 사용한다.
 
 ```sql
 create table events (
@@ -37,110 +59,89 @@ create table events (
   created_at timestamptz default now()
 );
 
--- 누구나 읽기/쓰기 가능하도록 허용 (개인 용도)
-alter table events enable row level security;
-create policy "allow all" on events for all using (true) with check (true);
+create table settings (
+  key   text primary key,
+  value text
+);
 ```
 
-이미 테이블이 있다면 완료 여부 컬럼과 기간(종료 날짜) 컬럼만 추가합니다.
+> ⚠️ 예전 가이드의 `allow all` RLS 정책은 보안 문제가 있어 더 이상 권장하지 않는다.
+> 현재 앱은 인증 전환(Phase 1 후반) 전까지 기존 정책으로 동작하므로,
+> 정책을 바꾸기 전에 마이그레이션 파일의 단계 구분을 반드시 확인할 것.
+> 정책을 먼저 조이면 앱이 즉시 멈춘다.
+
+이미 테이블이 있다면 완료 여부 컬럼과 기간(종료 날짜) 컬럼만 추가한다.
 
 ```sql
 alter table events add column if not exists completed boolean default false;
 alter table events add column if not exists end_date text;
 ```
 
-> `end_date` 컬럼을 아직 추가하지 않았어도 기간 일정은 동작합니다. 이 경우 앱이 종료 날짜를
-> `settings` 테이블의 일정 메타데이터(`app_event_meta`)에 대신 저장합니다. 컬럼을 추가하면 이후
-> 저장·수정하는 일정부터 `end_date` 컬럼에 기록됩니다.
+> `end_date` 컬럼이 없어도 기간 일정은 동작한다. 이 경우 앱이 종료 날짜를
+> `settings` 테이블의 일정 메타데이터(`app_event_meta`)에 대신 저장한다.
 
 ### 1-3. API 키 확인
 1. 좌측 메뉴 **Project Settings** → **API** 클릭
-2. 아래 두 값을 복사해 둡니다:
+2. 아래 두 값을 복사해 둔다:
    - **Project URL**: `https://xxxxxxxxxxxx.supabase.co`
-   - **anon public** 키: `eyJhbGci...` (긴 문자열)
+   - **anon public** 키 (긴 문자열)
 
 ---
 
-## 2단계 — Render.com 환경변수 설정
+## 2단계 — Netlify 환경변수 설정
 
-1. Render.com 대시보드 → 서비스 클릭 → **Environment** 탭
-2. **Add Environment Variable** 버튼으로 아래 2개 추가:
-
-| Key | Value |
-|-----|-------|
-| `SUPABASE_URL` | `https://xxxxxxxxxxxx.supabase.co` |
-| `SUPABASE_KEY` | `eyJhbGci...` (anon public 키) |
-
-3. **Save Changes** → 자동으로 재배포 시작
-
----
-
-## 3단계 — GitHub 코드 업데이트
-
-`app.py`와 `requirements.txt`가 변경되었으므로 GitHub에 다시 올립니다.
-
-1. GitHub 저장소에서 `app.py` 파일 클릭 → 연필(✏️) 아이콘으로 편집
-2. 새 내용으로 교체 후 **Commit changes**
-3. `requirements.txt`도 동일하게 업데이트
-4. Render.com이 자동으로 재배포 (약 1~2분)
-
----
-
-## 완료 확인
-
-배포 URL 접속 후 일정을 추가하고, 브라우저를 닫았다가 다시 열어도 일정이 유지되면 성공입니다.
-
-Supabase 대시보드의 **Table Editor → events** 에서 저장된 데이터를 직접 확인할 수도 있습니다.
-
----
-
-## 로컬 테스트 (선택)
-
-```bash
-# 환경변수 설정 후 실행
-export SUPABASE_URL=https://xxxxxxxxxxxx.supabase.co
-export SUPABASE_KEY=eyJhbGci...
-pip install -r requirements.txt
-python app.py
-```
-
----
-
-## Netlify 환경변수와 보안 (Phase 0)
-
-Google 캘린더 프록시(`netlify/functions/gcal.js`)는 앱 토큰 인증을 요구합니다.
-아래 환경변수를 Netlify **Site configuration > Environment variables**에 설정한 뒤 재배포하세요.
+Netlify 대시보드 → 사이트 → **Site configuration → Environment variables**에
+아래 값을 설정한 뒤 재배포한다. 비밀값은 코드나 DB에 넣지 않는다.
 
 | Key | 설명 |
 |-----|------|
-| `APP_PROXY_TOKEN` | 앱 토큰. 없으면 `ICLOUD_PROXY_TOKEN` 값을 재사용합니다 |
-| `ICLOUD_PROXY_TOKEN` | iCloud 프록시 토큰. `APP_PROXY_TOKEN`이 없으면 Google 프록시 인증에도 이 값을 사용합니다 |
-| `GOOGLE_CLIENT_SECRET` | **필수.** Google OAuth 클라이언트 보안 비밀번호. 환경변수로만 설정합니다 |
+| `SUPABASE_URL` | Supabase Project URL. `/api/config`가 프론트엔드에 전달 |
+| `SUPABASE_KEY` | Supabase anon public 키. `/api/config`가 프론트엔드에 전달 |
+| `ICLOUD_PROXY_TOKEN` | 앱 연동 토큰. iCloud 프록시와 Google 프록시 인증에 공통 사용 |
+| `APP_PROXY_TOKEN` | (선택) Google 프록시 전용 토큰. 설정하면 앱에 입력한 토큰과 값이 같아야 함. 보통은 설정하지 않고 `ICLOUD_PROXY_TOKEN` 재사용 |
+| `GOOGLE_CLIENT_ID` | Google OAuth 클라이언트 ID |
+| `GOOGLE_CLIENT_SECRET` | **필수.** Google OAuth 클라이언트 보안 비밀번호. 환경변수로만 설정 |
+| `GOOGLE_REDIRECT_URI` | (선택) 기본값 `https://yimschedulers.netlify.app/.netlify/functions/gcal/callback` |
+| `ICLOUD_EMAIL` | iCloud 연동 시 Apple 계정 이메일 |
+| `ICLOUD_APP_PASSWORD` | iCloud 앱 전용 암호 (기본 암호 아님) |
+| `ICLOUD_CALENDAR_NAME` | (선택) 사용할 iCloud 캘린더 이름 |
 
 주의 사항:
 
 - 프론트엔드는 설정 화면의 연동 토큰(iCloud 토큰 입력칸에 저장한 값)을
-  Google 프록시에도 `X-App-Token` 헤더로 보냅니다. 따라서 보통은
-  `ICLOUD_PROXY_TOKEN` 하나만 설정해 재사용하는 것을 권장합니다.
-  `APP_PROXY_TOKEN`을 따로 설정하려면 두 값을 같게 맞춰야 합니다.
-- 클라이언트 보안 비밀번호(secret)는 더 이상 앱 설정 화면에서 입력받지 않고,
-  DB(`settings` 테이블)에도 저장하지 않습니다. 요청에 포함되어 있어도 무시됩니다.
-- `GOOGLE_CLIENT_SECRET` 환경변수가 설정되어 있지 않으면 Google 연동이 끊깁니다.
-  배포 전에 환경변수를 먼저 설정하세요.
-- 토큰 환경변수가 없으면 Google 프록시는 503을, 토큰이 틀리면 401을 반환합니다.
+  Google 프록시에도 `X-App-Token` 헤더로 보낸다. 따라서 보통은
+  `ICLOUD_PROXY_TOKEN` 하나만 설정해 재사용하는 것을 권장한다.
+- 클라이언트 보안 비밀번호(secret)는 앱 설정 화면에서 입력받지 않고,
+  DB(`settings` 테이블)에도 저장하지 않는다.
+- `GOOGLE_CLIENT_SECRET`이 없으면 Google 연동이 끊긴다. 배포 전에 먼저 설정할 것.
+- `SUPABASE_URL`/`SUPABASE_KEY`가 없으면 `/api/config`는 503을 반환하고,
+  프론트엔드는 localStorage/하드코딩 폴백으로 동작을 이어간다.
+  환경변수를 설정한 뒤에는 하드코딩 폴백 제거가 다음 단계다.
+- 토큰 환경변수가 없으면 Google/iCloud 프록시는 503을, 토큰이 틀리면 401을 반환한다.
+
+Google 연동 상세 설정은 [GOOGLE_SETUP.md](GOOGLE_SETUP.md),
+iCloud 연동은 [ICLOUD_SETUP.md](ICLOUD_SETUP.md) 참고.
 
 ---
 
-## iCloud Calendar 선택 연동
+## 3단계 — 배포
 
-iPhone의 iCloud 캘린더 일정도 선택적으로 읽고 쓸 수 있습니다. 아래 환경변수를
-설정한 경우에만 웹앱에서 iCloud 연동 UI가 활성화됩니다.
+1. GitHub `main` 브랜치에 푸시한다.
+2. Netlify가 `static/`을 publish하고 `netlify/functions/`의 JS 함수를 배포한다.
+3. 배포 후 확인:
+   - 사이트 접속, 일정 추가 후 새로고침해도 유지되는지
+   - `GET /api/config`가 200으로 연결 정보를 반환하는지
+   - 토큰 없이 Google/iCloud API 호출 시 401이 반환되는지
+
+Supabase 대시보드의 **Table Editor → events**에서 저장된 데이터를 직접 확인할 수도 있다.
+
+---
+
+## 로컬 테스트
 
 ```bash
-export ICLOUD_EMAIL=your-apple-account@example.com
-export ICLOUD_APP_PASSWORD=xxxx-xxxx-xxxx-xxxx
-export ICLOUD_CALENDAR_NAME=Calendar
+node --test tests/*.test.js
 ```
 
-Apple 계정의 기본 암호가 아니라 앱 전용 암호를 사용해야 합니다. 전체 설정
-방법은 [ICLOUD_SETUP.md](ICLOUD_SETUP.md)를 참고하세요.
+프론트엔드는 정적 파일이라 로컬 서버로 `static/`을 열면 되지만,
+`/api/config`와 프록시 함수는 Netlify 환경(또는 `netlify dev`)에서만 동작한다.

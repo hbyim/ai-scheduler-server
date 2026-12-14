@@ -1,3 +1,7 @@
+# DEPRECATED (Phase 1 구조 통일): 배포 경로는 Netlify 단일 경로로 통일됐다.
+# 이 Flask 서버(Render 배포)는 유지보수가 중단됐으며, 새 기능·보안 수정은
+# netlify/functions/ 의 JS 함수에만 반영한다. 삭제는 다음 단계에서 진행한다.
+# 현재 구조는 README.md 참고.
 import os, uuid, json, re
 from datetime import date as date_type, datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
