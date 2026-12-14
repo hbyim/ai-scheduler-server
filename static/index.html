@@ -645,10 +645,9 @@ const DEFAULT_SPACES = [
 
 let events = [], gcalEvents = [], icloudEvents = [];
 let gcalAuthenticated = false, icloudConnected = false;
-// TODO(Phase 1): /api/config(Netlify 환경변수)가 정상 동작하면 아래 하드코딩
-// 폴백 URL/anon 키를 제거한다. 지금은 환경변수 미설정 시 앱이 멈추지 않도록 유지한다.
-let _sbUrl = 'https://hgnltcwzufcvzxwqgsfy.supabase.co';
-let _sbKey = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Imhnbmx0Y3d6dWZjdnp4d3Fnc2Z5Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3Nzk3NjM4MTksImV4cCI6MjA5NTMzOTgxOX0.E-ZvXk2y19vaCxZkJmuH4bJ7diA1C7OYMQgpOIZqkOI';
+// Supabase 연결 정보는 /api/config(Netlify 환경변수) 또는 설정 화면 입력값만 사용한다.
+let _sbUrl = '';
+let _sbKey = '';
 let completedIds = new Set();
 let completedMap = {};
 let completedMapUpdatedAt = 0;

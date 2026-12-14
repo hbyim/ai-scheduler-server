@@ -8,8 +8,8 @@ const ALLOWED_ORIGINS = new Set([
   'https://yimschedulers.netlify.app',
 ]);
 
-const SB_URL = (process.env.SUPABASE_URL || 'https://hgnltcwzufcvzxwqgsfy.supabase.co').replace(/\/$/, '');
-const SB_KEY = process.env.SUPABASE_KEY || 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Imhnbmx0Y3d6dWZjdnp4d3Fnc2Z5Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3Nzk3NjM4MTksImV4cCI6MjA5NTMzOTgxOX0.E-ZvXk2y19vaCxZkJmuH4bJ7diA1C7OYMQgpOIZqkOI';
+const SB_URL = (process.env.SUPABASE_URL || '').replace(/\/$/, '');
+const SB_KEY = process.env.SUPABASE_KEY || '';
 
 function corsHeaders(origin) {
   return {
