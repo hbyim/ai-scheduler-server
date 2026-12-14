@@ -74,8 +74,17 @@ create policy "allow all" on settings for all using (true) with check (true);
 | `SUPABASE_URL` | `https://xxxx.supabase.co` |
 | `SUPABASE_KEY` | `eyJ...` (anon key) |
 | `GOOGLE_CLIENT_ID` | `123456789-abc....apps.googleusercontent.com` |
-| `GOOGLE_CLIENT_SECRET` | `GOCSPX-...` |
+| `GOOGLE_CLIENT_SECRET` | `GOCSPX-...` (**필수**, 아래 주의 참고) |
 | `GOOGLE_REDIRECT_URI` | `https://your-app-name.netlify.app/api/auth/callback` |
+| `APP_PROXY_TOKEN` | 앱 토큰 (임의의 긴 문자열). 없으면 `ICLOUD_PROXY_TOKEN`을 재사용 |
+
+> ⚠️ 클라이언트 보안 비밀번호(secret)는 앱 설정 화면에서 입력하지 않고,
+> DB에도 저장하지 않습니다. **Netlify 환경변수 `GOOGLE_CLIENT_SECRET`로만 설정**하세요.
+> 이 환경변수가 없으면 Google 연동이 동작하지 않습니다. 배포 전에 먼저 설정하세요.
+>
+> 앱 토큰은 보통 `ICLOUD_PROXY_TOKEN` 하나만 설정해 재사용하는 것을 권장합니다.
+> 프론트엔드가 설정 화면의 연동 토큰을 Google 프록시에도 같은 값으로 보내기 때문입니다.
+> `APP_PROXY_TOKEN`을 따로 설정하려면 두 값을 같게 맞춰야 합니다.
 
 3. 저장 후 **Deploys** 탭에서 **Trigger deploy** → **Deploy site** 클릭
 
@@ -112,10 +121,12 @@ Netlify에 처음 배포하는 경우:
 ## STEP 6 — 앱에서 Google 캘린더 연결
 
 1. Netlify URL 접속 (예: `https://your-app-name.netlify.app`)
-2. 사이드바 **📅 Google 캘린더** 섹션에서 **G Google로 로그인** 클릭
-3. 팝업에서 Google 계정 선택 → 권한 허용
-4. 팝업이 닫히고 "✅ Google 캘린더가 연결되었습니다" 토스트 표시
-5. Google 일정이 초록색 **GC** 뱃지로 캘린더에 표시됨
+2. 설정 화면의 연동 토큰 입력칸에 앱 토큰(`APP_PROXY_TOKEN` 또는 재사용하는 `ICLOUD_PROXY_TOKEN` 값)을 먼저 저장
+3. 설정 화면의 **Google 캘린더** 섹션에서 클라이언트 ID를 저장 (secret은 입력하지 않음)
+4. **Google로 로그인** 클릭
+5. 팝업에서 Google 계정 선택 → 권한 허용
+6. 팝업이 닫히고 "Google 캘린더가 연결되었습니다" 토스트 표시
+7. Google 일정이 **GC** 뱃지로 캘린더에 표시됨
 
 ---
 
@@ -137,6 +148,15 @@ Netlify에 처음 배포하는 경우:
 
 **"GOOGLE_CLIENT_ID가 설정되지 않았습니다" 오류 시**
 → Netlify > Site configuration > Environment variables에 환경변수가 제대로 저장됐는지 확인 후 재배포
+
+**401 "앱 연동 토큰이 올바르지 않습니다" 오류 시**
+→ 설정 화면에 저장한 연동 토큰이 Netlify 환경변수 `APP_PROXY_TOKEN`(또는 재사용하는 `ICLOUD_PROXY_TOKEN`) 값과 같은지 확인
+
+**503 "APP_PROXY_TOKEN이 설정되지 않았습니다" 오류 시**
+→ Netlify 환경변수에 `APP_PROXY_TOKEN` 또는 `ICLOUD_PROXY_TOKEN`을 설정한 뒤 재배포
+
+**Google 로그인은 되는데 일정이 안 불러와질 때**
+→ `GOOGLE_CLIENT_SECRET` 환경변수가 설정되어 있는지 확인. secret은 DB에 저장되지 않으므로 환경변수가 없으면 연동이 끊깁니다
 
 **일정이 로드되지 않을 때**
 → 사이드바 🔄 새로고침 버튼 클릭. 또는 로그아웃 후 재로그인

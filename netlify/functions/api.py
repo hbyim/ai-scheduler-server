@@ -388,9 +388,9 @@ def handle_health():
         r = req.get(sb_url(url), headers=sb_headers(key), params={'limit': '1'}, timeout=5)
         if r.ok:
             return ok({'status': 'ok', 'supabase': 'connected'})
-        return err(f'Supabase {r.status_code}: {r.text}', 503)
+        print(f'Supabase error {r.status_code}: {r.text}'); return err('데이터베이스 연결에 실패했습니다.', 503)
     except Exception as e:
-        return err(str(e), 503)
+        print(f'health check error: {e}'); return err('데이터베이스 연결에 실패했습니다.', 503)
 
 def handle_get_events():
     ok_flag, url, key, msg = check_config()
@@ -398,10 +398,10 @@ def handle_get_events():
     try:
         r = req.get(sb_url(url), headers=sb_headers(key),
                     params={'order': 'date.asc,time.asc'}, timeout=10)
-        if not r.ok: return err(f'Supabase {r.status_code}: {r.text}', 500)
+        if not r.ok: print(f'Supabase error {r.status_code}: {r.text}'); return err('데이터베이스 요청에 실패했습니다.', 500)
         return ok([to_front(e) for e in r.json()])
     except Exception as e:
-        return err(str(e))
+        print(f'server error: {e}'); return err('서버 오류가 발생했습니다.')
 
 def handle_create_event(data):
     ok_flag, url, key, msg = check_config()
@@ -411,11 +411,11 @@ def handle_create_event(data):
             data['id'] = str(uuid.uuid4())[:8]
         db_row = to_db(data)
         r = req.post(sb_url(url), headers=sb_headers(key), json=db_row, timeout=10)
-        if not r.ok: return err(f'Supabase {r.status_code}: {r.text}', 500)
+        if not r.ok: print(f'Supabase error {r.status_code}: {r.text}'); return err('데이터베이스 요청에 실패했습니다.', 500)
         rows = r.json()
         return ok(to_front(rows[0] if rows else db_row), 201)
     except Exception as e:
-        return err(str(e))
+        print(f'server error: {e}'); return err('서버 오류가 발생했습니다.')
 
 def handle_update_event(event_id, data):
     ok_flag, url, key, msg = check_config()
@@ -425,11 +425,11 @@ def handle_update_event(event_id, data):
         db_row = to_db(data)
         r = req.patch(sb_url(url, f'?id=eq.{event_id}'),
                       headers=sb_headers(key), json=db_row, timeout=10)
-        if not r.ok: return err(f'Supabase {r.status_code}: {r.text}', 500)
+        if not r.ok: print(f'Supabase error {r.status_code}: {r.text}'); return err('데이터베이스 요청에 실패했습니다.', 500)
         rows = r.json()
         return ok(to_front(rows[0] if rows else db_row))
     except Exception as e:
-        return err(str(e))
+        print(f'server error: {e}'); return err('서버 오류가 발생했습니다.')
 
 def handle_delete_event(event_id):
     ok_flag, url, key, msg = check_config()
@@ -437,29 +437,10 @@ def handle_delete_event(event_id):
     try:
         r = req.delete(sb_url(url, f'?id=eq.{event_id}'),
                        headers=sb_headers(key), timeout=10)
-        if not r.ok: return err(f'Supabase {r.status_code}: {r.text}', 500)
+        if not r.ok: print(f'Supabase error {r.status_code}: {r.text}'); return err('데이터베이스 요청에 실패했습니다.', 500)
         return ok({'ok': True})
     except Exception as e:
-        return err(str(e))
-
-def handle_fetch_ics(ics_url):
-    if not ics_url.startswith('http'):
-        return err('Invalid URL', 400)
-    try:
-        r = req.get(ics_url, timeout=15,
-                    headers={'User-Agent': 'Mozilla/5.0 (compatible; AI-Scheduler/1.0)'})
-        if not r.ok:
-            return err(f'ICS fetch failed: {r.status_code}', 500)
-        return {
-            'statusCode': 200,
-            'headers': {
-                **CORS_HEADERS,
-                'Content-Type': 'text/calendar; charset=utf-8',
-            },
-            'body': r.text,
-        }
-    except Exception as e:
-        return err(str(e))
+        print(f'server error: {e}'); return err('서버 오류가 발생했습니다.')
 
 def handle_auth_google():
     if not os.environ.get('GOOGLE_CLIENT_ID'):
@@ -471,7 +452,7 @@ def handle_auth_google():
         )
         return ok({'url': auth_url})
     except Exception as e:
-        return err(str(e))
+        print(f'server error: {e}'); return err('서버 오류가 발생했습니다.')
 
 def handle_auth_callback(code, error_param):
     if error_param or not code:
@@ -486,7 +467,7 @@ def handle_auth_callback(code, error_param):
             msg = 'google_auth_error'
     return html_resp(
         f'<html><body><script>'
-        f'window.opener&&window.opener.postMessage("{msg}","*");'
+        'var origins=["https://hbyim.github.io","https://yimschedulers.netlify.app"];if(window.opener){origins.forEach(function(o){window.opener.postMessage("' + msg + '",o);});}'
         f'window.close();'
         f'</script></body></html>'
     )
@@ -512,30 +493,30 @@ def handle_gcal_list():
             'timeMin': time_min, 'timeMax': time_max,
             'singleEvents': 'true', 'orderBy': 'startTime', 'maxResults': 250,
         })
-        if not r.ok: return err(r.text, r.status_code)
+        if not r.ok: print(f'Google Calendar API error {r.status_code}: {r.text}'); return err('Google 캘린더 요청에 실패했습니다.', r.status_code)
         return ok([gcal_to_app(ev) for ev in r.json().get('items', [])])
     except Exception as e:
-        return err(str(e))
+        print(f'server error: {e}'); return err('서버 오류가 발생했습니다.')
 
 def handle_gcal_create(data):
     creds = get_gcal_creds()
     if not creds: return err('Not authenticated', 401)
     try:
         r = gcal_req('post', '/calendars/primary/events', creds, json=app_to_gcal(data))
-        if not r.ok: return err(r.text, r.status_code)
+        if not r.ok: print(f'Google Calendar API error {r.status_code}: {r.text}'); return err('Google 캘린더 요청에 실패했습니다.', r.status_code)
         return ok(gcal_to_app(r.json()), 201)
     except Exception as e:
-        return err(str(e))
+        print(f'server error: {e}'); return err('서버 오류가 발생했습니다.')
 
 def handle_gcal_update(gcal_id, data):
     creds = get_gcal_creds()
     if not creds: return err('Not authenticated', 401)
     try:
         r = gcal_req('put', f'/calendars/primary/events/{gcal_id}', creds, json=app_to_gcal(data))
-        if not r.ok: return err(r.text, r.status_code)
+        if not r.ok: print(f'Google Calendar API error {r.status_code}: {r.text}'); return err('Google 캘린더 요청에 실패했습니다.', r.status_code)
         return ok(gcal_to_app(r.json()))
     except Exception as e:
-        return err(str(e))
+        print(f'server error: {e}'); return err('서버 오류가 발생했습니다.')
 
 def handle_gcal_delete(gcal_id):
     creds = get_gcal_creds()
@@ -543,10 +524,10 @@ def handle_gcal_delete(gcal_id):
     try:
         r = gcal_req('delete', f'/calendars/primary/events/{gcal_id}', creds)
         if r.status_code not in (200, 204):
-            return err(r.text, r.status_code)
+            print(f'Google Calendar API error {r.status_code}: {r.text}'); return err('Google 캘린더 요청에 실패했습니다.', r.status_code)
         return ok({'ok': True})
     except Exception as e:
-        return err(str(e))
+        print(f'server error: {e}'); return err('서버 오류가 발생했습니다.')
 
 def handle_icloud_status():
     if not icloud_is_configured():
@@ -562,7 +543,7 @@ def handle_icloud_status():
         return ok({
             'configured': True,
             'connected': False,
-            'error': str(e),
+            'error': 'iCloud 연결에 실패했습니다.',
         })
 
 def handle_icloud_list():
@@ -582,7 +563,7 @@ def handle_icloud_list():
             events.extend(caldav_object_to_app(caldav_event))
         return ok(events)
     except Exception as e:
-        return err(str(e))
+        print(f'server error: {e}'); return err('서버 오류가 발생했습니다.')
 
 def handle_icloud_create(data):
     if not icloud_is_configured():
@@ -596,7 +577,7 @@ def handle_icloud_create(data):
                     'source': 'icloud'}
         return ok(parsed[0] if parsed else fallback, 201)
     except Exception as e:
-        return err(str(e))
+        print(f'server error: {e}'); return err('서버 오류가 발생했습니다.')
 
 def handle_icloud_update(icloud_id, data):
     if not icloud_is_configured():
@@ -611,7 +592,7 @@ def handle_icloud_update(icloud_id, data):
                     'icloudId': icloud_id, 'source': 'icloud'}
         return ok(parsed[0] if parsed else fallback)
     except Exception as e:
-        return err(str(e))
+        print(f'server error: {e}'); return err('서버 오류가 발생했습니다.')
 
 def handle_icloud_delete(icloud_id):
     if not icloud_is_configured():
@@ -621,7 +602,7 @@ def handle_icloud_delete(icloud_id):
         find_icloud_event(calendar, icloud_id).delete()
         return ok({'ok': True})
     except Exception as e:
-        return err(str(e))
+        print(f'server error: {e}'); return err('서버 오류가 발생했습니다.')
 
 # ─── 메인 핸들러 (Netlify Functions 진입점) ────────────────────────────────────
 def handler(event, context):
@@ -663,9 +644,6 @@ def handler(event, context):
             if method == 'PUT':    return handle_update_event(eid, data)
             if method == 'DELETE': return handle_delete_event(eid)
 
-        # ICS proxy (Outlook)
-        if route == '/fetch-ics' and method == 'GET':
-            return handle_fetch_ics(qs.get('url', ''))
 
         # Google OAuth
         if route == '/auth/google' and method == 'GET':
@@ -704,4 +682,4 @@ def handler(event, context):
         return err('Not found', 404)
 
     except Exception as e:
-        return err(f'Internal error: {str(e)}', 500)
+        print(f'internal error: {e}'); return err('서버 오류가 발생했습니다.', 500)

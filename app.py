@@ -370,9 +370,9 @@ def health():
         r = req.get(sb_url(url), headers=sb_headers(key), params={'limit': '1'}, timeout=5)
         if r.ok:
             return jsonify({'status': 'ok', 'supabase': 'connected'})
-        return jsonify({'status': 'error', 'message': f'Supabase {r.status_code}: {r.text}'}), 503
+        print(f'Supabase error {r.status_code}: {r.text}'); return jsonify({'status': 'error', 'message': '데이터베이스 연결에 실패했습니다.'}), 503
     except Exception as e:
-        return jsonify({'status': 'error', 'message': str(e)}), 503
+        print(f'health check error: {e}'); return jsonify({'status': 'error', 'message': '데이터베이스 연결에 실패했습니다.'}), 503
 
 # ─── Local events (Supabase) ───────────────────────────────────────────────────
 @app.route('/api/events', methods=['GET'])
@@ -382,10 +382,10 @@ def get_events():
     try:
         r = req.get(sb_url(url), headers=sb_headers(key),
                     params={'order': 'date.asc,time.asc'}, timeout=10)
-        if not r.ok: return jsonify({'error': f'Supabase {r.status_code}: {r.text}'}), 500
+        if not r.ok: print(f'Supabase error {r.status_code}: {r.text}'); return jsonify({'error': '데이터베이스 요청에 실패했습니다.'}), 500
         return jsonify([to_front(e) for e in r.json()])
     except Exception as e:
-        return jsonify({'error': str(e)}), 500
+        print(f'server error: {e}'); return jsonify({'error': '서버 오류가 발생했습니다.'}), 500
 
 @app.route('/api/events', methods=['POST'])
 def create_event():
@@ -397,11 +397,11 @@ def create_event():
             data['id'] = str(uuid.uuid4())[:8]
         db_row = to_db(data)
         r = req.post(sb_url(url), headers=sb_headers(key), json=db_row, timeout=10)
-        if not r.ok: return jsonify({'error': f'Supabase {r.status_code}: {r.text}'}), 500
+        if not r.ok: print(f'Supabase error {r.status_code}: {r.text}'); return jsonify({'error': '데이터베이스 요청에 실패했습니다.'}), 500
         rows = r.json()
         return jsonify(to_front(rows[0] if rows else db_row)), 201
     except Exception as e:
-        return jsonify({'error': str(e)}), 500
+        print(f'server error: {e}'); return jsonify({'error': '서버 오류가 발생했습니다.'}), 500
 
 @app.route('/api/events/<event_id>', methods=['PUT'])
 def update_event(event_id):
@@ -413,11 +413,11 @@ def update_event(event_id):
         db_row = to_db(data)
         r = req.patch(sb_url(url, f'?id=eq.{event_id}'),
                       headers=sb_headers(key), json=db_row, timeout=10)
-        if not r.ok: return jsonify({'error': f'Supabase {r.status_code}: {r.text}'}), 500
+        if not r.ok: print(f'Supabase error {r.status_code}: {r.text}'); return jsonify({'error': '데이터베이스 요청에 실패했습니다.'}), 500
         rows = r.json()
         return jsonify(to_front(rows[0] if rows else db_row))
     except Exception as e:
-        return jsonify({'error': str(e)}), 500
+        print(f'server error: {e}'); return jsonify({'error': '서버 오류가 발생했습니다.'}), 500
 
 @app.route('/api/events/<event_id>', methods=['DELETE'])
 def delete_event(event_id):
@@ -426,25 +426,10 @@ def delete_event(event_id):
     try:
         r = req.delete(sb_url(url, f'?id=eq.{event_id}'),
                        headers=sb_headers(key), timeout=10)
-        if not r.ok: return jsonify({'error': f'Supabase {r.status_code}: {r.text}'}), 500
+        if not r.ok: print(f'Supabase error {r.status_code}: {r.text}'); return jsonify({'error': '데이터베이스 요청에 실패했습니다.'}), 500
         return jsonify({'ok': True})
     except Exception as e:
-        return jsonify({'error': str(e)}), 500
-
-# ─── ICS proxy (Outlook) ───────────────────────────────────────────────────────
-@app.route('/api/fetch-ics')
-def fetch_ics():
-    url = request.args.get('url', '').strip()
-    if not url.startswith('http'):
-        return jsonify({'error': 'Invalid URL'}), 400
-    try:
-        r = req.get(url, timeout=15,
-                    headers={'User-Agent': 'Mozilla/5.0 (compatible; AI-Scheduler/1.0)'})
-        if not r.ok:
-            return jsonify({'error': f'ICS fetch failed: {r.status_code}'}), 500
-        return r.text, 200, {'Content-Type': 'text/calendar; charset=utf-8'}
-    except Exception as e:
-        return jsonify({'error': str(e)}), 500
+        print(f'server error: {e}'); return jsonify({'error': '서버 오류가 발생했습니다.'}), 500
 
 # ─── Google OAuth ──────────────────────────────────────────────────────────────
 @app.route('/api/auth/google')
@@ -473,7 +458,7 @@ def auth_callback():
             msg = 'google_auth_error'
     return (
         f'<html><body><script>'
-        f'window.opener&&window.opener.postMessage("{msg}","*");'
+        'var origins=["https://hbyim.github.io","https://yimschedulers.netlify.app"];if(window.opener){origins.forEach(function(o){window.opener.postMessage("' + msg + '",o);});}'
         f'window.close();'
         f'</script></body></html>'
     )
@@ -503,10 +488,10 @@ def gcal_list():
             'timeMin': time_min, 'timeMax': time_max,
             'singleEvents': 'true', 'orderBy': 'startTime', 'maxResults': 250,
         })
-        if not r.ok: return jsonify({'error': r.text}), r.status_code
+        if not r.ok: print(f'Google Calendar API error {r.status_code}: {r.text}'); return jsonify({'error': 'Google 캘린더 요청에 실패했습니다.'}), r.status_code
         return jsonify([gcal_to_app(ev) for ev in r.json().get('items', [])])
     except Exception as e:
-        return jsonify({'error': str(e)}), 500
+        print(f'server error: {e}'); return jsonify({'error': '서버 오류가 발생했습니다.'}), 500
 
 @app.route('/api/gcal/events', methods=['POST'])
 def gcal_create():
@@ -515,10 +500,10 @@ def gcal_create():
     try:
         r = gcal_req('post', '/calendars/primary/events', creds,
                      json=app_to_gcal(request.get_json()))
-        if not r.ok: return jsonify({'error': r.text}), r.status_code
+        if not r.ok: print(f'Google Calendar API error {r.status_code}: {r.text}'); return jsonify({'error': 'Google 캘린더 요청에 실패했습니다.'}), r.status_code
         return jsonify(gcal_to_app(r.json())), 201
     except Exception as e:
-        return jsonify({'error': str(e)}), 500
+        print(f'server error: {e}'); return jsonify({'error': '서버 오류가 발생했습니다.'}), 500
 
 @app.route('/api/gcal/events/<gcal_id>', methods=['PUT'])
 def gcal_update(gcal_id):
@@ -527,10 +512,10 @@ def gcal_update(gcal_id):
     try:
         r = gcal_req('put', f'/calendars/primary/events/{gcal_id}', creds,
                      json=app_to_gcal(request.get_json()))
-        if not r.ok: return jsonify({'error': r.text}), r.status_code
+        if not r.ok: print(f'Google Calendar API error {r.status_code}: {r.text}'); return jsonify({'error': 'Google 캘린더 요청에 실패했습니다.'}), r.status_code
         return jsonify(gcal_to_app(r.json()))
     except Exception as e:
-        return jsonify({'error': str(e)}), 500
+        print(f'server error: {e}'); return jsonify({'error': '서버 오류가 발생했습니다.'}), 500
 
 @app.route('/api/gcal/events/<gcal_id>', methods=['DELETE'])
 def gcal_delete(gcal_id):
@@ -539,10 +524,10 @@ def gcal_delete(gcal_id):
     try:
         r = gcal_req('delete', f'/calendars/primary/events/{gcal_id}', creds)
         if r.status_code not in (200, 204):
-            return jsonify({'error': r.text}), r.status_code
+            print(f'Google Calendar API error {r.status_code}: {r.text}'); return jsonify({'error': 'Google 캘린더 요청에 실패했습니다.'}), r.status_code
         return jsonify({'ok': True})
     except Exception as e:
-        return jsonify({'error': str(e)}), 500
+        print(f'server error: {e}'); return jsonify({'error': '서버 오류가 발생했습니다.'}), 500
 
 # ─── iCloud Calendar CRUD ─────────────────────────────────────────────────────
 @app.route('/api/icloud/status')
@@ -560,7 +545,7 @@ def icloud_status():
         return jsonify({
             'configured': True,
             'connected': False,
-            'error': str(e),
+            'error': 'iCloud 연결에 실패했습니다.',
         })
 
 @app.route('/api/icloud/events', methods=['GET'])
@@ -581,7 +566,7 @@ def icloud_list():
             events.extend(caldav_object_to_app(caldav_event))
         return jsonify(events)
     except Exception as e:
-        return jsonify({'error': str(e)}), 500
+        print(f'server error: {e}'); return jsonify({'error': '서버 오류가 발생했습니다.'}), 500
 
 @app.route('/api/icloud/events', methods=['POST'])
 def icloud_create():
@@ -596,7 +581,7 @@ def icloud_create():
         return jsonify(parsed[0] if parsed else {**data, 'id': f'icloud_{uid}',
                                                 'icloudId': uid, 'source': 'icloud'}), 201
     except Exception as e:
-        return jsonify({'error': str(e)}), 500
+        print(f'server error: {e}'); return jsonify({'error': '서버 오류가 발생했습니다.'}), 500
 
 @app.route('/api/icloud/events/<icloud_id>', methods=['PUT'])
 def icloud_update(icloud_id):
@@ -612,7 +597,7 @@ def icloud_update(icloud_id):
         return jsonify(parsed[0] if parsed else {**data, 'id': f'icloud_{icloud_id}',
                                                 'icloudId': icloud_id, 'source': 'icloud'})
     except Exception as e:
-        return jsonify({'error': str(e)}), 500
+        print(f'server error: {e}'); return jsonify({'error': '서버 오류가 발생했습니다.'}), 500
 
 @app.route('/api/icloud/events/<icloud_id>', methods=['DELETE'])
 def icloud_delete(icloud_id):
@@ -623,7 +608,7 @@ def icloud_delete(icloud_id):
         find_icloud_event(calendar, icloud_id).delete()
         return jsonify({'ok': True})
     except Exception as e:
-        return jsonify({'error': str(e)}), 500
+        print(f'server error: {e}'); return jsonify({'error': '서버 오류가 발생했습니다.'}), 500
 
 if __name__ == '__main__':
     port = int(os.environ.get('PORT', 5000))

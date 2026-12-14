@@ -106,6 +106,31 @@ python app.py
 
 ---
 
+## Netlify 환경변수와 보안 (Phase 0)
+
+Google 캘린더 프록시(`netlify/functions/gcal.js`)는 앱 토큰 인증을 요구합니다.
+아래 환경변수를 Netlify **Site configuration > Environment variables**에 설정한 뒤 재배포하세요.
+
+| Key | 설명 |
+|-----|------|
+| `APP_PROXY_TOKEN` | 앱 토큰. 없으면 `ICLOUD_PROXY_TOKEN` 값을 재사용합니다 |
+| `ICLOUD_PROXY_TOKEN` | iCloud 프록시 토큰. `APP_PROXY_TOKEN`이 없으면 Google 프록시 인증에도 이 값을 사용합니다 |
+| `GOOGLE_CLIENT_SECRET` | **필수.** Google OAuth 클라이언트 보안 비밀번호. 환경변수로만 설정합니다 |
+
+주의 사항:
+
+- 프론트엔드는 설정 화면의 연동 토큰(iCloud 토큰 입력칸에 저장한 값)을
+  Google 프록시에도 `X-App-Token` 헤더로 보냅니다. 따라서 보통은
+  `ICLOUD_PROXY_TOKEN` 하나만 설정해 재사용하는 것을 권장합니다.
+  `APP_PROXY_TOKEN`을 따로 설정하려면 두 값을 같게 맞춰야 합니다.
+- 클라이언트 보안 비밀번호(secret)는 더 이상 앱 설정 화면에서 입력받지 않고,
+  DB(`settings` 테이블)에도 저장하지 않습니다. 요청에 포함되어 있어도 무시됩니다.
+- `GOOGLE_CLIENT_SECRET` 환경변수가 설정되어 있지 않으면 Google 연동이 끊깁니다.
+  배포 전에 환경변수를 먼저 설정하세요.
+- 토큰 환경변수가 없으면 Google 프록시는 503을, 토큰이 틀리면 401을 반환합니다.
+
+---
+
 ## iCloud Calendar 선택 연동
 
 iPhone의 iCloud 캘린더 일정도 선택적으로 읽고 쓸 수 있습니다. 아래 환경변수를

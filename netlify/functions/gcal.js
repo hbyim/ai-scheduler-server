@@ -1,3 +1,5 @@
+const { timingSafeEqual } = require('node:crypto');
+
 const TIMEZONE = 'Asia/Seoul';
 const GCAL_API = 'https://www.googleapis.com/calendar/v3';
 const GCAL_SCOPE = 'https://www.googleapis.com/auth/calendar';
@@ -14,7 +16,7 @@ function corsHeaders(origin) {
     'Access-Control-Allow-Origin': ALLOWED_ORIGINS.has(origin)
       ? origin
       : 'https://hbyim.github.io',
-    'Access-Control-Allow-Headers': 'Content-Type',
+    'Access-Control-Allow-Headers': 'Content-Type, X-App-Token',
     'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
     'Content-Type': 'application/json; charset=utf-8',
     Vary: 'Origin',
@@ -35,6 +37,33 @@ function htmlResponse(body) {
     headers: { 'Content-Type': 'text/html; charset=utf-8' },
     body,
   };
+}
+
+function secureEqual(left, right) {
+  const a = Buffer.from(left || '');
+  const b = Buffer.from(right || '');
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+// 앱 토큰 인증 (Phase 0 응급 조치).
+// APP_PROXY_TOKEN을 우선 사용하고, 없으면 기존 ICLOUD_PROXY_TOKEN을 재사용한다.
+// 프론트엔드는 localStorage에 저장된 연동 토큰을 X-App-Token 헤더로 보낸다.
+// 따라서 두 환경변수를 따로 설정할 경우 값이 같아야 하며,
+// 보통은 ICLOUD_PROXY_TOKEN 하나만 설정해 재사용하는 것을 권장한다.
+function authorizeApp(event, origin) {
+  const expected = process.env.APP_PROXY_TOKEN || process.env.ICLOUD_PROXY_TOKEN || '';
+  if (!expected) {
+    return jsonResponse(503, {
+      error: 'Netlify 환경변수 APP_PROXY_TOKEN(또는 ICLOUD_PROXY_TOKEN)이 설정되지 않았습니다. 환경변수를 설정한 뒤 재배포하세요.',
+    }, origin);
+  }
+  const supplied = event.headers?.['x-app-token']
+    || event.headers?.['X-App-Token']
+    || '';
+  if (!secureEqual(supplied, expected)) {
+    return jsonResponse(401, { error: '앱 연동 토큰이 올바르지 않습니다. 설정에서 연동 토큰을 확인하세요.' }, origin);
+  }
+  return null;
 }
 
 function sbHeaders(prefer = 'return=representation') {
@@ -82,7 +111,11 @@ async function loadOauth() {
   const stored = parseStored(await settingGet('google_oauth'));
   return {
     client_id: String(stored.client_id || process.env.GOOGLE_CLIENT_ID || '').trim(),
-    client_secret: String(stored.client_secret || process.env.GOOGLE_CLIENT_SECRET || '').trim(),
+    // 보안: client secret은 환경변수에서만 읽는다. DB(settings)에 저장된
+    // 기존 secret 폴백은 제거했다. 따라서 Netlify 환경변수
+    // GOOGLE_CLIENT_SECRET가 설정되어 있지 않으면 Google 연동이 끊긴다.
+    // 배포 전에 반드시 환경변수를 먼저 설정할 것.
+    client_secret: String(process.env.GOOGLE_CLIENT_SECRET || '').trim(),
     redirect_uri: String(stored.redirect_uri || process.env.GOOGLE_REDIRECT_URI || DEFAULT_REDIRECT).trim(),
   };
 }
@@ -249,6 +282,13 @@ exports.handler = async function handler(event) {
   const method = event.httpMethod || 'GET';
   const qs = event.queryStringParameters || {};
 
+  // OAuth 콜백은 Google이 리다이렉트하는 요청이라 앱 토큰을 실을 수 없어 예외로 둔다.
+  // (state 파라미터 검증은 다음 단계에서 추가 예정)
+  if (!(route === '/callback' && method === 'GET')) {
+    const authError = authorizeApp(event, origin);
+    if (authError) return authError;
+  }
+
   try {
     if ((route === '/status' || route === '/') && method === 'GET') {
       const tokens = await readTokens();
@@ -267,18 +307,20 @@ exports.handler = async function handler(event) {
 
     if (route === '/oauth' && method === 'POST') {
       const data = event.body ? JSON.parse(event.body) : {};
+      // 보안: client_secret은 요청에 포함되어 있어도 무시하고 DB에 저장하지 않는다.
+      // secret은 Netlify 환경변수 GOOGLE_CLIENT_SECRET로만 설정한다.
       const next = {
         client_id: String(data.client_id || oauth.client_id || '').trim(),
-        client_secret: String(data.client_secret || oauth.client_secret || '').trim(),
         redirect_uri: String(data.redirect_uri || oauth.redirect_uri || DEFAULT_REDIRECT).trim(),
       };
-      if (!next.client_id || !next.client_secret) {
-        return jsonResponse(400, { error: '클라이언트 ID와 보안 비밀번호가 필요합니다.' }, origin);
+      if (!next.client_id) {
+        return jsonResponse(400, { error: '클라이언트 ID가 필요합니다.' }, origin);
       }
       await settingSet('google_oauth', JSON.stringify(next));
       return jsonResponse(200, {
         ok: true,
-        configured: true,
+        configured: Boolean(next.client_id && oauth.client_secret),
+        secret_configured: Boolean(oauth.client_secret),
         client_id: next.client_id,
         redirect_uri: next.redirect_uri,
       }, origin);
@@ -287,7 +329,7 @@ exports.handler = async function handler(event) {
     if (route === '/google' && method === 'GET') {
       if (!oauth.client_id) {
         return jsonResponse(503, {
-          error: 'Google 클라이언트 ID가 없습니다. 설정에서 클라이언트 ID와 보안 비밀번호를 저장한 뒤 다시 로그인하세요.',
+          error: 'Google 클라이언트 ID가 없습니다. 설정에서 클라이언트 ID를 저장하고, Netlify 환경변수 GOOGLE_CLIENT_SECRET가 설정되어 있는지 확인한 뒤 다시 로그인하세요.',
         }, origin);
       }
       const params = new URLSearchParams({
@@ -307,7 +349,7 @@ exports.handler = async function handler(event) {
       let detail = qs.error || '';
       if (!qs.error && qs.code) {
         if (!oauth.client_id || !oauth.client_secret) {
-          detail = '설정에서 Google 클라이언트 ID와 보안 비밀번호를 먼저 저장하세요.';
+          detail = 'Google 클라이언트 ID와 Netlify 환경변수 GOOGLE_CLIENT_SECRET 설정을 먼저 확인하세요.';
         } else {
           const res = await fetch('https://oauth2.googleapis.com/token', {
             method: 'POST',
@@ -325,13 +367,17 @@ exports.handler = async function handler(event) {
             await saveTokens(payload);
             msg = 'google_auth_success';
           } else {
-            detail = payload.error_description || payload.error || `token ${res.status}`;
+            console.error('Google token exchange failed', res.status, payload.error || '');
+            detail = 'Google 인증에 실패했습니다. 서버 로그를 확인하세요.';
           }
         }
       }
-      const safe = String(detail).replace(/[\\'"]/g, '');
+      const safe = String(detail).replace(/[<>&\\'"]/g, '');
+      const postMessageScript = [...ALLOWED_ORIGINS]
+        .map(o => `window.opener&&window.opener.postMessage("${msg}","${o}");`)
+        .join('');
       return htmlResponse(
-        `<html><body style="font-family:sans-serif;padding:24px">${msg === 'google_auth_success' ? '로그인되었습니다. 창을 닫아도 됩니다.' : '로그인에 실패했습니다.' + (safe ? `<div style="margin-top:8px;color:#b4564a">${safe}</div>` : '')}<script>window.opener&&window.opener.postMessage("${msg}","*");${msg === 'google_auth_success' ? 'window.close();' : ''}</script></body></html>`
+        `<html><body style="font-family:sans-serif;padding:24px">${msg === 'google_auth_success' ? '로그인되었습니다. 창을 닫아도 됩니다.' : '로그인에 실패했습니다.' + (safe ? `<div style="margin-top:8px;color:#b4564a">${safe}</div>` : '')}<script>${postMessageScript}${msg === 'google_auth_success' ? 'window.close();' : ''}</script></body></html>`
       );
     }
 
@@ -349,14 +395,14 @@ exports.handler = async function handler(event) {
       const timeMax = new Date(now.getTime() + 90 * 86400000).toISOString();
       const path = `/calendars/primary/events?timeMin=${encodeURIComponent(timeMin)}&timeMax=${encodeURIComponent(timeMax)}&singleEvents=true&orderBy=startTime&maxResults=250`;
       const result = await gcalRequest('GET', path, accessToken);
-      if (!result.ok) return jsonResponse(result.status, { error: result.json }, origin);
+      if (!result.ok) { console.error('Google Calendar API error', result.status, result.json); return jsonResponse(result.status, { error: 'Google 캘린더 요청에 실패했습니다.' }, origin); }
       return jsonResponse(200, (result.json.items || []).map(gcalToApp), origin);
     }
 
     const data = event.body ? JSON.parse(event.body) : {};
     if (route === '/events' && method === 'POST') {
       const result = await gcalRequest('POST', '/calendars/primary/events', accessToken, appToGcal(data));
-      if (!result.ok) return jsonResponse(result.status, { error: result.json }, origin);
+      if (!result.ok) { console.error('Google Calendar API error', result.status, result.json); return jsonResponse(result.status, { error: 'Google 캘린더 요청에 실패했습니다.' }, origin); }
       return jsonResponse(201, gcalToApp(result.json), origin);
     }
 
@@ -364,18 +410,19 @@ exports.handler = async function handler(event) {
     if (match && method === 'PUT') {
       const gid = decodeURIComponent(match[1]);
       const result = await gcalRequest('PUT', `/calendars/primary/events/${gid}`, accessToken, appToGcal(data));
-      if (!result.ok) return jsonResponse(result.status, { error: result.json }, origin);
+      if (!result.ok) { console.error('Google Calendar API error', result.status, result.json); return jsonResponse(result.status, { error: 'Google 캘린더 요청에 실패했습니다.' }, origin); }
       return jsonResponse(200, gcalToApp(result.json), origin);
     }
     if (match && method === 'DELETE') {
       const gid = decodeURIComponent(match[1]);
       const result = await gcalRequest('DELETE', `/calendars/primary/events/${gid}`, accessToken);
-      if (!result.ok && result.status !== 204) return jsonResponse(result.status, { error: result.json }, origin);
+      if (!result.ok && result.status !== 204) { console.error('Google Calendar API error', result.status, result.json); return jsonResponse(result.status, { error: 'Google 캘린더 요청에 실패했습니다.' }, origin); }
       return jsonResponse(200, { ok: true }, origin);
     }
 
     return jsonResponse(404, { error: 'Not found' }, origin);
   } catch (error) {
-    return jsonResponse(500, { error: error.message || String(error) }, origin);
+    console.error('gcal handler error', error);
+    return jsonResponse(500, { error: '서버 오류가 발생했습니다.' }, origin);
   }
 };
