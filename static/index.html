@@ -10,6 +10,7 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
 <meta name="apple-mobile-web-app-title" content="일정">
 <link rel="apple-touch-icon" href="/icon-192.png">
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
 <style>
   :root {
     --bg: #f3f1ec;
@@ -389,6 +390,24 @@
     .filter-pop { right: auto; left: 0; }
   }
 
+  /* 로그인 게이트: 세션이 확인되기 전에는 앱 본문을 숨긴다 */
+  body:not(.authed) #appRoot { display: none; }
+  .auth-gate {
+    position: fixed; inset: 0; z-index: 200; display: flex;
+    align-items: center; justify-content: center; background: var(--bg); padding: 20px;
+  }
+  body.authed .auth-gate { display: none; }
+  .auth-card {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 16px;
+    padding: 36px 32px; max-width: 360px; width: 100%; text-align: center;
+    box-shadow: 0 12px 40px rgba(44,42,38,.08);
+  }
+  .auth-card h1 { font-size: 22px; margin: 0 0 8px; letter-spacing: -.02em; }
+  .auth-card p { color: var(--muted); font-size: 13px; line-height: 1.6; margin: 0 0 24px; }
+  .auth-card .primary { width: 100%; height: 44px; font-size: 14px; }
+  .auth-card .primary:disabled { opacity: .5; cursor: default; }
+  .auth-status { margin-top: 14px; font-size: 12px; color: var(--muted); min-height: 16px; }
+
   @media (max-width: 480px) {
     .month {
       min-width: max(100%, calc(7 * 64px));
@@ -402,6 +421,14 @@
 </style>
 </head>
 <body>
+<div class="auth-gate" id="authGate">
+  <div class="auth-card">
+    <h1>일정</h1>
+    <p>할 일을 시간으로 바꾸고 하루를 다시 짜주는 캘린더.<br>계속하려면 로그인하세요.</p>
+    <button class="primary" id="authLoginBtn" onclick="signInWithGoogle()" disabled>Google로 로그인</button>
+    <div class="auth-status" id="authStatus">로그인 상태를 확인하는 중…</div>
+  </div>
+</div>
 <div class="app" id="appRoot">
   <nav class="rail">
     <div class="mark" title="일정"></div>
@@ -595,6 +622,11 @@
         </div>
       </div>
       <div class="set-card">
+        <h4>계정</h4>
+        <div class="muted" id="authAccountEmail" style="margin-bottom:8px">로그인 정보를 확인하는 중…</div>
+        <button class="ghost" id="authLogoutBtn" onclick="signOut()" style="display:none">로그아웃</button>
+      </div>
+      <div class="set-card">
         <h4>Supabase</h4>
         <div id="sbConnected" style="display:none">
           <div class="muted" style="margin-bottom:8px">연결됨</div>
@@ -648,6 +680,10 @@ let gcalAuthenticated = false, icloudConnected = false;
 // Supabase 연결 정보는 /api/config(Netlify 환경변수) 또는 설정 화면 입력값만 사용한다.
 let _sbUrl = '';
 let _sbKey = '';
+let sbClient = null;      // supabase-js 클라이언트 (Auth 전용, REST는 직접 호출 유지)
+let authSession = null;   // 현재 세션 (access_token을 REST Authorization에 사용)
+let authChecked = false;  // 최초 세션 확인 완료 여부
+let appDataLoaded = false;
 let completedIds = new Set();
 let completedMap = {};
 let completedMapUpdatedAt = 0;
@@ -1230,7 +1266,75 @@ async function apiFetch(path, options = {}, timeoutMs = 20000) {
   } finally { clearTimeout(timer); }
 }
 function _sbHeaders() {
-  return { apikey: _sbKey, Authorization: `Bearer ${_sbKey}`, 'Content-Type': 'application/json', Prefer: 'return=representation' };
+  // 로그인 세션이 있으면 access_token으로 RLS(auth.uid())를 통과하고,
+  // 없으면 마이그레이션 전 동작을 위해 anon 키로 폴백한다.
+  const token = authSession?.access_token || _sbKey;
+  return { apikey: _sbKey, Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', Prefer: 'return=representation' };
+}
+
+// ─── Supabase Auth (Google 로그인) ─────────────────────────────────────────────
+function setAuthStatus(text) {
+  const el = document.getElementById('authStatus');
+  if (el) el.textContent = text || '';
+}
+function updateAuthUI() {
+  const email = authSession?.user?.email || '';
+  document.body.classList.toggle('authed', !!authSession);
+  const emailEl = document.getElementById('authAccountEmail');
+  if (emailEl) emailEl.textContent = email ? `${email} 계정으로 로그인됨` : '로그인되어 있지 않습니다.';
+  const logoutBtn = document.getElementById('authLogoutBtn');
+  if (logoutBtn) logoutBtn.style.display = authSession ? '' : 'none';
+  const loginBtn = document.getElementById('authLoginBtn');
+  if (loginBtn) loginBtn.disabled = !sbClient;
+  if (!authSession && authChecked) setAuthStatus('');
+}
+function cleanAuthHash() {
+  // OAuth 복귀 해시(#access_token=...)를 주소창에서 제거한다.
+  if (/access_token=|error_description=/.test(location.hash)) {
+    history.replaceState(null, '', location.pathname + location.search);
+  }
+}
+async function initAuth() {
+  if (sbClient) return !!authSession;
+  if (!window.supabase?.createClient) {
+    authChecked = true;
+    setAuthStatus('로그인 모듈을 불러오지 못했습니다. 새로고침해 주세요.');
+    updateAuthUI();
+    return false;
+  }
+  sbClient = window.supabase.createClient(_sbUrl, _sbKey);
+  sbClient.auth.onAuthStateChange((event, session) => {
+    authSession = session;
+    authChecked = true;
+    cleanAuthHash();
+    updateAuthUI();
+    if (event === 'SIGNED_IN' && session && !appDataLoaded) loadEvents();
+    if (event === 'SIGNED_OUT') appDataLoaded = false;
+  });
+  const { data } = await sbClient.auth.getSession();
+  authSession = data?.session || null;
+  authChecked = true;
+  cleanAuthHash();
+  updateAuthUI();
+  return !!authSession;
+}
+async function signInWithGoogle() {
+  if (!sbClient) { setAuthStatus('로그인 준비가 아직 끝나지 않았습니다.'); return; }
+  setAuthStatus('Google 로그인으로 이동합니다…');
+  const { error } = await sbClient.auth.signInWithOAuth({
+    provider: 'google',
+    options: { redirectTo: location.origin + location.pathname },
+  });
+  if (error) setAuthStatus('로그인 실패: ' + error.message);
+}
+async function signOut() {
+  if (!sbClient) return;
+  await sbClient.auth.signOut();
+  authSession = null;
+  appDataLoaded = false;
+  closeModal('settingsModal');
+  updateAuthUI();
+  showToast('로그아웃했습니다');
 }
 function _toFront(e) {
   return { id:e.id, title:e.title, date:e.date, time:e.time, endTime:e.end_time, endDate:e.end_date, location:e.location, note:e.note, priority:['high','mid','low'].includes(e.priority)?e.priority:'mid', completed:!!e.completed };
@@ -1324,7 +1428,16 @@ async function loadEvents() {
   renderSpaces();
   try {
     const ready = await initSupabase();
-    if (!ready) { setSaveStatus('error', 'Supabase 미설정'); renderAll(); startAlarmChecker(); return; }
+    if (!ready) {
+      authChecked = true;
+      setAuthStatus('서버 설정을 불러오지 못했습니다. 잠시 후 새로고침해 주세요.');
+      updateAuthUI();
+      setSaveStatus('error', 'Supabase 미설정');
+      return;
+    }
+    const signedIn = await initAuth();
+    if (!signedIn) { setSaveStatus('error', '로그인 필요'); return; }
+    appDataLoaded = true;
     const probe = await fetch(`${_sbUrl}/rest/v1/events?select=completed&limit=1`, { headers: _sbHeaders() });
     supabaseHasCompleted = probe.ok;
     const probeEnd = await fetch(`${_sbUrl}/rest/v1/events?select=end_date&limit=1`, { headers: _sbHeaders() });
@@ -2186,6 +2299,7 @@ function snoozeAlarm(){ if (!alarmQueue.length) return; snoozed[alarmQueue[0].ev
 function startAlarmChecker(){ requestNotifPermission(); checkUpcomingEvents(); if (alarmCheckInterval) clearInterval(alarmCheckInterval); alarmCheckInterval=setInterval(checkUpcomingEvents, 60000); }
 
 document.addEventListener('keydown', e => {
+  if (!authSession) return; // 로그인 게이트에서는 단축키 비활성
   const typing = e.target.matches('input,textarea');
   if (e.key==='Escape') { ['addModal','detailModal','settingsModal','filterPop'].forEach(id => { const el=document.getElementById(id); if (el) el.style.display = id==='filterPop'?'none':'none'; }); if (typing) e.target.blur(); return; }
   if (typing) return;
