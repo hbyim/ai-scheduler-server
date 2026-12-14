@@ -425,7 +425,7 @@
   <div class="auth-card">
     <h1>일정</h1>
     <p>할 일을 시간으로 바꾸고 하루를 다시 짜주는 캘린더.<br>계속하려면 로그인하세요.</p>
-    <button class="primary" id="authLoginBtn" onclick="signInWithGoogle()" disabled>Google로 로그인</button>
+    <button class="primary" id="authLoginBtn" onclick="signInWithGoogle()">Google로 로그인</button>
     <div class="auth-status" id="authStatus">로그인 상태를 확인하는 중…</div>
   </div>
 </div>
@@ -1284,8 +1284,6 @@ function updateAuthUI() {
   if (emailEl) emailEl.textContent = email ? `${email} 계정으로 로그인됨` : '로그인되어 있지 않습니다.';
   const logoutBtn = document.getElementById('authLogoutBtn');
   if (logoutBtn) logoutBtn.style.display = authSession ? '' : 'none';
-  const loginBtn = document.getElementById('authLoginBtn');
-  if (loginBtn) loginBtn.disabled = !sbClient;
   if (!authSession && authChecked) setAuthStatus('');
 }
 function cleanAuthHash() {
@@ -1319,7 +1317,12 @@ async function initAuth() {
   return !!authSession;
 }
 async function signInWithGoogle() {
-  if (!sbClient) { setAuthStatus('로그인 준비가 아직 끝나지 않았습니다.'); return; }
+  if (!sbClient) {
+    setAuthStatus('로그인을 준비하는 중…');
+    const ready = await initSupabase();
+    if (ready) await initAuth();
+  }
+  if (!sbClient) { setAuthStatus('로그인 준비에 실패했습니다. 새로고침 후 다시 시도해 주세요.'); return; }
   setAuthStatus('Google 로그인으로 이동합니다…');
   const { error } = await sbClient.auth.signInWithOAuth({
     provider: 'google',
