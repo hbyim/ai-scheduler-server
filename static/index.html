@@ -1443,12 +1443,17 @@ function disconnectSupabase() {
   localStorage.removeItem('sbUrl'); localStorage.removeItem('sbKey'); _sbUrl=''; _sbKey=''; updateSupabaseUI(false);
 }
 async function initSupabase() {
-  try {
-    const cfg = await apiFetch('/api/config', {}, 5000);
-    const sUrl = (cfg.supabaseUrl || '').replace(/\/$/, '');
-    const sKey = cfg.supabaseKey || '';
-    if (sUrl && sKey) { _sbUrl = sUrl; _sbKey = sKey; updateSupabaseUI(true); return true; }
-  } catch(e) { console.warn('서버 config 로드 실패:', e.message); }
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const cfg = await apiFetch('/api/config', { cache: 'no-store' }, 10000);
+      const sUrl = (cfg.supabaseUrl || '').replace(/\/$/, '');
+      const sKey = cfg.supabaseKey || '';
+      if (sUrl && sKey) { _sbUrl = sUrl; _sbKey = sKey; updateSupabaseUI(true); return true; }
+    } catch(e) {
+      console.warn('서버 config 로드 실패:', e.message);
+      if (attempt < 2) await new Promise(r => setTimeout(r, 800 * (attempt + 1)));
+    }
+  }
   const lsUrl = localStorage.getItem('sbUrl') || '';
   const lsKey = localStorage.getItem('sbKey') || '';
   if (lsUrl && lsKey) { _sbUrl = lsUrl; _sbKey = lsKey; updateSupabaseUI(true); return true; }
