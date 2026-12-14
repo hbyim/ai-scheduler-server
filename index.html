@@ -1,88 +1,15 @@
 <!doctype html>
-<!-- DEPRECATED (Phase 1 구조 통일): 배포 경로는 Netlify 단일 경로로 통일됐다.
-     이 GitHub Pages 로더는 유지보수가 중단됐으며, 삭제는 다음 단계에서 진행한다.
-     현재 구조는 README.md 참고. -->
+<!-- Phase 1 구조 통일: 배포 경로는 Netlify 단일 경로다.
+     GitHub Pages 로더는 제거됐고, 기존 북마크는 Netlify 주소로 이동한다. -->
 <html lang="ko">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>일정</title>
-  <meta name="theme-color" content="#3d3a36">
-  <style>
-    body {
-      margin: 0;
-      min-height: 100vh;
-      display: grid;
-      place-items: center;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-      color: #2c2a26;
-      background: #f3f1ec;
-    }
-    .loading { text-align: center; line-height: 1.7; }
-    .spinner {
-      width: 28px;
-      height: 28px;
-      margin: 0 auto 12px;
-      border: 3px solid #e6e2d8;
-      border-top-color: #3d3a36;
-      border-radius: 50%;
-      animation: spin .7s linear infinite;
-    }
-    @keyframes spin { to { transform: rotate(360deg); } }
-  </style>
+  <meta http-equiv="refresh" content="0; url=https://yimschedulers.netlify.app/">
+  <script>location.replace('https://yimschedulers.netlify.app/' + location.search + location.hash);</script>
 </head>
 <body>
-  <div class="loading" id="loading">
-    <div class="spinner"></div>
-    일정을 불러오는 중입니다…
-  </div>
-  <script>
-    (async () => {
-      try {
-        const response = await fetch('./static/index.html?v=period-v1', {
-          cache: 'no-store',
-        });
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
-
-        let html = await response.text();
-
-        // GitHub Pages project site는 저장소 하위 경로에서 서비스되므로
-        // 원본의 루트 절대경로를 Pages용 상대경로로 보정한다.
-        html = html
-          .replace('href="/manifest.json"', 'href="./manifest.json"')
-          .replaceAll('href="/icon-192.png"', 'href="./static/icon-192.png"')
-          .replaceAll("icon: '/icon-192.png'", "icon: './static/icon-192.png'")
-          .replaceAll("badge: '/icon-192.png'", "badge: './static/icon-192.png'")
-          .replace(
-            "navigator.serviceWorker.register('/sw.js')",
-            "navigator.serviceWorker.register('./sw.js')"
-          );
-
-        // GitHub Pages에서는 서버 코드를 실행할 수 없으므로 iCloud 요청은
-        // Netlify의 보호된 CalDAV 프록시로 전달한다.
-        html = html.replace(
-          "const ICLOUD_API_BASE = window.__ICLOUD_API_BASE__ || API_BASE;",
-          "const ICLOUD_API_BASE = 'https://yimschedulers.netlify.app/.netlify/functions/icloud';"
-        );
-        html = html.replace(
-          "const GCAL_API_BASE = window.__GCAL_API_BASE__ || API_BASE;",
-          "const GCAL_API_BASE = 'https://yimschedulers.netlify.app/.netlify/functions/gcal';"
-        );
-        html = html.replace(
-          "return fetch(ICLOUD_API_BASE + path, { ...options, headers });",
-          "const target = ICLOUD_API_BASE ? ICLOUD_API_BASE + path.replace(/^\\/api\\/icloud/, '') : API_BASE + path; return fetch(target, { ...options, headers });"
-        );
-
-        document.open();
-        document.write(html);
-        document.close();
-      } catch (error) {
-        document.getElementById('loading').innerHTML =
-          '<strong>앱을 불러오지 못했습니다.</strong><br>' +
-          '잠시 후 새로고침해 주세요.';
-        console.error(error);
-      }
-    })();
-  </script>
+  <p>앱 주소가 <a href="https://yimschedulers.netlify.app/">yimschedulers.netlify.app</a>으로 이동했습니다.</p>
 </body>
 </html>
