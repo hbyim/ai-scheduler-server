@@ -721,7 +721,7 @@ function icloudFetch(path, options = {}) {
   const target = ICLOUD_API_BASE
     ? ICLOUD_API_BASE + path.replace(/^\/api\/icloud/, '')
     : API_BASE + path;
-  return fetch(target, { ...options, headers });
+  return fetch(target, { cache: 'no-store', ...options, headers });
 }
 async function readICloudJson(response) {
   const contentType = response.headers.get('content-type') || '';
