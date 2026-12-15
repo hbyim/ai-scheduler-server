@@ -624,7 +624,7 @@
         <h4>계정</h4>
         <div class="muted" id="authAccountEmail" style="margin-bottom:8px">로그인 정보를 확인하는 중…</div>
         <button class="ghost" id="authLogoutBtn" onclick="signOut()" style="display:none">로그아웃</button>
-        <div class="muted" style="margin-top:8px">빌드 2026-12-15c</div>
+        <div class="muted" style="margin-top:8px">빌드 2026-12-15d</div>
       </div>
       <div class="set-card">
         <h4>Supabase</h4>
@@ -853,6 +853,8 @@ async function syncTable(table, rows, existingQuery) {
       method: 'DELETE',
       headers: { Prefer: 'return=minimal' },
     });
+    const remain = await sbRest(`${table}?select=id&id=in.(${stale.join(',')})`);
+    if (remain && remain.length) throw new Error(table + ' 삭제가 DB에 반영되지 않았습니다');
   }
 }
 async function persistSpacesNow() {
@@ -894,8 +896,8 @@ async function persistInboxNow() {
     // 미래의 scheduled 태스크(Phase 3)를 지우지 않도록 legacy_id 있는 행만 정리한다.
     await syncTable('tasks', rows, 'legacy_id=not.is.null&status=in.(inbox,done)');
     writeLocalCache();
-  } catch {
-    showToast('Inbox 저장에 실패했습니다. 네트워크 후 다시 시도하세요', 5000);
+  } catch (e) {
+    showToast('Inbox 저장 실패: ' + e.message, 15000);
   }
 }
 async function persistNotesNow() {
@@ -1401,6 +1403,8 @@ async function apiDelete(id) {
     await sbRest(`app_events?id=eq.${encodeURIComponent(id)}`, {
       method: 'DELETE', headers: { Prefer: 'return=minimal' },
     });
+    const remain = await sbRest(`app_events?select=id&id=eq.${encodeURIComponent(id)}`);
+    if (remain && remain.length) throw new Error('삭제가 DB에 반영되지 않았습니다 (권한/세션 확인 필요)');
     events = events.filter(e => e.id !== id);
     delete completedMap[id];
     syncCompletedIdsFromMap();
@@ -2005,7 +2009,7 @@ async function deleteCurrentEvent(){
       delete eventMeta[currentEventId]; persistEventMetaNow();
     } else await apiDelete(currentEventId);
     closeModal('detailModal'); renderAll(); showToast('삭제했습니다');
-  } catch(e){ showToast('삭제 실패: '+e.message); }
+  } catch(e){ showToast('삭제 실패: '+e.message, 15000); setSaveStatus('error', '삭제 실패: '+e.message); }
 }
 function editCurrentEvent(){
   const e=allEvents().find(ev=>ev.id===currentEventId); if(!e) return;
