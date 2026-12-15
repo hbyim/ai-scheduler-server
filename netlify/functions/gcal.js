@@ -8,8 +8,29 @@ const ALLOWED_ORIGINS = new Set([
   'https://yimschedulers.netlify.app',
 ]);
 
-const SB_URL = (process.env.SUPABASE_URL || '').replace(/\/$/, '');
-const SB_KEY = process.env.SUPABASE_KEY || '';
+// 환경변수는 호출 시점에 읽는다 (테스트 격리와 재배포 없는 값 교체 대비).
+function sbUrl() {
+  return (process.env.SUPABASE_URL || '').replace(/\/$/, '');
+}
+function serviceRoleKey() {
+  return process.env.SUPABASE_SERVICE_ROLE_KEY || '';
+}
+function ownerEmail() {
+  return String(process.env.APP_OWNER_EMAIL || 'yim.hongbin@gmail.com').trim().toLowerCase();
+}
+
+// 설정 누락은 일반 500이 아니라 503으로 드러낸다. 비밀값 자체는 응답에 넣지 않는다.
+class ConfigError extends Error {
+  constructor(message) {
+    super(message);
+    this.statusCode = 503;
+  }
+}
+function requireServiceRole() {
+  if (!sbUrl() || !serviceRoleKey()) {
+    throw new ConfigError('Netlify 환경변수 SUPABASE_URL과 SUPABASE_SERVICE_ROLE_KEY가 필요합니다. 설정한 뒤 재배포하세요.');
+  }
+}
 
 function corsHeaders(origin) {
   return {
@@ -66,59 +87,50 @@ function authorizeApp(event, origin) {
   return null;
 }
 
-function sbHeaders(prefer = 'return=representation') {
+function sbServiceHeaders(prefer = 'return=representation') {
+  const key = serviceRoleKey();
   return {
-    apikey: SB_KEY,
-    Authorization: `Bearer ${SB_KEY}`,
+    apikey: key,
+    Authorization: `Bearer ${key}`,
     'Content-Type': 'application/json',
     Prefer: prefer,
   };
 }
 
-async function settingGet(key) {
-  const res = await fetch(`${SB_URL}/rest/v1/settings?key=eq.${encodeURIComponent(key)}&select=value`, {
-    headers: sbHeaders(),
+// oauth_tokens.user_id 결정: APP_OWNER_EMAIL 계정을 Auth Admin API에서 찾는다.
+// 단일 사용자 앱이라 모듈 수준 캐시로 충분하다.
+let ownerCache = null; // { email, id }
+async function ownerUserId() {
+  requireServiceRole();
+  const email = ownerEmail();
+  if (ownerCache && ownerCache.email === email) return ownerCache.id;
+  const res = await fetch(`${sbUrl()}/auth/v1/admin/users?per_page=1000`, {
+    headers: sbServiceHeaders(),
   });
-  if (!res.ok) return null;
-  const rows = await res.json();
-  return rows[0]?.value || null;
-}
-
-async function settingSet(key, value) {
-  await fetch(`${SB_URL}/rest/v1/settings`, {
-    method: 'POST',
-    headers: sbHeaders('resolution=merge-duplicates,return=minimal'),
-    body: JSON.stringify({ key, value }),
-  });
-}
-
-async function settingDel(key) {
-  await fetch(`${SB_URL}/rest/v1/settings?key=eq.${encodeURIComponent(key)}`, {
-    method: 'DELETE',
-    headers: sbHeaders('return=minimal'),
-  });
+  if (!res.ok) {
+    console.error('Supabase Auth Admin API error', res.status);
+    throw new ConfigError('서버 설정을 확인하지 못했습니다. SUPABASE_SERVICE_ROLE_KEY를 확인하세요.');
+  }
+  const data = await res.json().catch(() => ({}));
+  const user = (data.users || []).find(u => String(u.email || '').toLowerCase() === email);
+  if (!user?.id) {
+    console.error('Owner user not found for APP_OWNER_EMAIL');
+    throw new ConfigError('서버 설정을 확인하지 못했습니다. APP_OWNER_EMAIL 계정이 Supabase Auth에 있는지 확인하세요.');
+  }
+  ownerCache = { email, id: user.id };
+  return user.id;
 }
 
 const DEFAULT_REDIRECT = 'https://yimschedulers.netlify.app/.netlify/functions/gcal/callback';
 
-function parseStored(raw) {
-  if (!raw) return {};
-  if (typeof raw === 'object') return raw;
-  try { return JSON.parse(raw); } catch { return {}; }
-}
-
 async function loadOauth() {
-  const stored = parseStored(await settingGet('google_oauth'));
+  // 클라이언트 ID/secret/redirect는 환경변수 전용이다.
+  // settings 테이블(google_oauth) 경로는 제거했으므로, 값이 없으면
+  // Netlify 환경변수 GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET를 설정해야 한다.
   return {
-    // 환경변수가 있으면 우선한다. DB에 옛 클라이언트 ID가 남아 있어도
-    // 새 프로젝트의 ID/secret 쌍이 어긋나지 않게 하기 위함이다.
-    client_id: String(process.env.GOOGLE_CLIENT_ID || stored.client_id || '').trim(),
-    // 보안: client secret은 환경변수에서만 읽는다. DB(settings)에 저장된
-    // 기존 secret 폴백은 제거했다. 따라서 Netlify 환경변수
-    // GOOGLE_CLIENT_SECRET가 설정되어 있지 않으면 Google 연동이 끊긴다.
-    // 배포 전에 반드시 환경변수를 먼저 설정할 것.
+    client_id: String(process.env.GOOGLE_CLIENT_ID || '').trim(),
     client_secret: String(process.env.GOOGLE_CLIENT_SECRET || '').trim(),
-    redirect_uri: String(stored.redirect_uri || process.env.GOOGLE_REDIRECT_URI || DEFAULT_REDIRECT).trim(),
+    redirect_uri: String(process.env.GOOGLE_REDIRECT_URI || DEFAULT_REDIRECT).trim(),
   };
 }
 
@@ -218,17 +230,53 @@ function appToGcal(data) {
 }
 
 async function readTokens() {
-  const raw = await settingGet('google_tokens');
-  if (!raw) return null;
-  try { return JSON.parse(raw); } catch { return null; }
+  const userId = await ownerUserId();
+  const res = await fetch(
+    `${sbUrl()}/rest/v1/oauth_tokens?user_id=eq.${encodeURIComponent(userId)}&provider=eq.google&select=access_token,refresh_token,expires_at`,
+    { headers: sbServiceHeaders() },
+  );
+  if (!res.ok) {
+    console.error('oauth_tokens read error', res.status);
+    throw new ConfigError('서버 설정을 확인하지 못했습니다. SUPABASE_SERVICE_ROLE_KEY를 확인하세요.');
+  }
+  const rows = await res.json().catch(() => []);
+  return rows[0] || null;
 }
 
 async function saveTokens(tokens) {
+  const userId = await ownerUserId();
   const current = (await readTokens()) || {};
-  await settingSet('google_tokens', JSON.stringify({
-    access_token: tokens.access_token || current.access_token,
-    refresh_token: tokens.refresh_token || current.refresh_token,
-  }));
+  // Google 응답은 expires_in(초)으로 온다. oauth_tokens.expires_at(timestamptz)으로 변환해 저장한다.
+  const expiresAt = tokens.expires_in
+    ? new Date(Date.now() + Number(tokens.expires_in) * 1000).toISOString()
+    : (tokens.expires_at || current.expires_at || null);
+  const res = await fetch(`${sbUrl()}/rest/v1/oauth_tokens?on_conflict=user_id,provider`, {
+    method: 'POST',
+    headers: sbServiceHeaders('resolution=merge-duplicates,return=minimal'),
+    body: JSON.stringify({
+      user_id: userId,
+      provider: 'google',
+      access_token: tokens.access_token || current.access_token || null,
+      refresh_token: tokens.refresh_token || current.refresh_token || null,
+      expires_at: expiresAt,
+    }),
+  });
+  if (!res.ok) {
+    console.error('oauth_tokens save error', res.status);
+    throw new ConfigError('Google 토큰을 저장하지 못했습니다. 서버 설정을 확인하세요.');
+  }
+}
+
+async function deleteTokens() {
+  const userId = await ownerUserId();
+  const res = await fetch(
+    `${sbUrl()}/rest/v1/oauth_tokens?user_id=eq.${encodeURIComponent(userId)}&provider=eq.google`,
+    { method: 'DELETE', headers: sbServiceHeaders('return=minimal') },
+  );
+  if (!res.ok) {
+    console.error('oauth_tokens delete error', res.status);
+    throw new ConfigError('Google 토큰을 삭제하지 못했습니다. 서버 설정을 확인하세요.');
+  }
 }
 
 async function refreshAccessToken(tokens, oauth) {
@@ -252,6 +300,11 @@ async function refreshAccessToken(tokens, oauth) {
 async function getAccessToken(oauth) {
   const tokens = await readTokens();
   if (!tokens?.access_token && !tokens?.refresh_token) return null;
+  // 만료 1분 전까지는 저장된 access_token을 그대로 쓴다.
+  const expiresMs = tokens.expires_at ? Date.parse(tokens.expires_at) : NaN;
+  if (tokens.access_token && Number.isFinite(expiresMs) && expiresMs > Date.now() + 60000) {
+    return tokens.access_token;
+  }
   if (tokens.refresh_token) {
     const refreshed = await refreshAccessToken(tokens, oauth);
     if (refreshed?.access_token) return refreshed.access_token;
@@ -309,22 +362,24 @@ exports.handler = async function handler(event) {
 
     if (route === '/oauth' && method === 'POST') {
       const data = event.body ? JSON.parse(event.body) : {};
-      // 보안: client_secret은 요청에 포함되어 있어도 무시하고 DB에 저장하지 않는다.
-      // secret은 Netlify 환경변수 GOOGLE_CLIENT_SECRET로만 설정한다.
-      const next = {
-        client_id: String(data.client_id || oauth.client_id || '').trim(),
-        redirect_uri: String(data.redirect_uri || oauth.redirect_uri || DEFAULT_REDIRECT).trim(),
-      };
-      if (!next.client_id) {
-        return jsonResponse(400, { error: '클라이언트 ID가 필요합니다.' }, origin);
+      // 보안: client_secret은 요청에 포함되어 있어도 무시한다.
+      // 클라이언트 ID/secret은 DB에 저장하지 않고 Netlify 환경변수로만 설정한다.
+      if (!oauth.client_id) {
+        return jsonResponse(503, {
+          error: 'Netlify 환경변수 GOOGLE_CLIENT_ID가 설정되지 않았습니다. 환경변수를 설정한 뒤 재배포하세요.',
+        }, origin);
       }
-      await settingSet('google_oauth', JSON.stringify(next));
+      if (data.client_id && String(data.client_id).trim() !== oauth.client_id) {
+        return jsonResponse(400, {
+          error: '클라이언트 ID는 Netlify 환경변수 GOOGLE_CLIENT_ID로만 변경할 수 있습니다.',
+        }, origin);
+      }
       return jsonResponse(200, {
         ok: true,
-        configured: Boolean(next.client_id && oauth.client_secret),
+        configured: Boolean(oauth.client_id && oauth.client_secret),
         secret_configured: Boolean(oauth.client_secret),
-        client_id: next.client_id,
-        redirect_uri: next.redirect_uri,
+        client_id: oauth.client_id,
+        redirect_uri: oauth.redirect_uri,
       }, origin);
     }
 
@@ -366,8 +421,13 @@ exports.handler = async function handler(event) {
           });
           const payload = await res.json().catch(() => ({}));
           if (res.ok && payload.access_token) {
-            await saveTokens(payload);
-            msg = 'google_auth_success';
+            try {
+              await saveTokens(payload);
+              msg = 'google_auth_success';
+            } catch (saveError) {
+              console.error('Google token save failed', saveError.message);
+              detail = 'Google 토큰 저장에 실패했습니다. 서버 설정을 확인하세요.';
+            }
           } else {
             console.error('Google token exchange failed', res.status, payload.error || '');
             detail = 'Google 인증에 실패했습니다. 서버 로그를 확인하세요.';
@@ -384,7 +444,7 @@ exports.handler = async function handler(event) {
     }
 
     if (route === '/logout' && method === 'POST') {
-      await settingDel('google_tokens');
+      await deleteTokens();
       return jsonResponse(200, { ok: true }, origin);
     }
 
@@ -424,7 +484,14 @@ exports.handler = async function handler(event) {
 
     return jsonResponse(404, { error: 'Not found' }, origin);
   } catch (error) {
+    if (error instanceof ConfigError) {
+      console.error('gcal config error', error.message);
+      return jsonResponse(503, { error: error.message }, origin);
+    }
     console.error('gcal handler error', error);
     return jsonResponse(500, { error: '서버 오류가 발생했습니다.' }, origin);
   }
 };
+
+// 테스트에서 owner 캐시를 비우기 위한 내부 헬퍼
+exports._resetOwnerCache = function () { ownerCache = null; };
