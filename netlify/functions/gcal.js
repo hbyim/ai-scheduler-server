@@ -149,6 +149,17 @@ function shiftDate(dateString, days) {
   return new Date(Date.UTC(y, m - 1, d + days)).toISOString().slice(0, 10);
 }
 
+// 서버(Netlify)는 UTC로 동작하므로, Google dateTime은 Asia/Seoul 기준으로 변환한다.
+function seoulParts(iso) {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: TIMEZONE, year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+  }).formatToParts(new Date(iso));
+  const get = (t) => parts.find((p) => p.type === t)?.value || '00';
+  const hour = get('hour') === '24' ? '00' : get('hour');
+  return { date: `${get('year')}-${get('month')}-${get('day')}`, time: `${hour}:${get('minute')}` };
+}
+
 function gcalToApp(ev) {
   const start = ev.start || {};
   const end = ev.end || {};
@@ -156,17 +167,17 @@ function gcalToApp(ev) {
   let time = null;
   let endTime = null;
   if (start.dateTime) {
-    const dt = new Date(start.dateTime);
-    date = `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())}`;
-    time = `${pad(dt.getHours())}:${pad(dt.getMinutes())}`;
+    const parts = seoulParts(start.dateTime);
+    date = parts.date;
+    time = parts.time;
   } else {
     date = start.date || '';
   }
   let endDate = null;
   if (end.dateTime) {
-    const dt = new Date(end.dateTime);
-    endTime = `${pad(dt.getHours())}:${pad(dt.getMinutes())}`;
-    endDate = `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())}`;
+    const parts = seoulParts(end.dateTime);
+    endTime = parts.time;
+    endDate = parts.date;
   } else if (end.date) {
     // 종일 일정의 end.date는 배타적(다음 날)이므로 하루를 뺀다.
     endDate = shiftDate(end.date, -1);
