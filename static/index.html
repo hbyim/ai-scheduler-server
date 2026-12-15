@@ -686,9 +686,6 @@ let appDataLoaded = false;
 let completedIds = new Set();
 let completedMap = {};
 let completedMapUpdatedAt = 0;
-let supabaseHasCompleted = false;
-let supabaseHasEndDate = false;
-let supabaseHasSettings = null;
 let localStateUpdatedAt = 0;
 let spacesUpdatedAt = 0;
 let eventMetaUpdatedAt = 0;
@@ -708,7 +705,7 @@ let currentDate = new Date();
 let currentEventId = null;
 let editingEventId = null;
 let selectedPriority = 'mid';
-let selectedSpaceId = 'personal';
+let selectedSpaceId = null;
 let activeSpaceId = null;
 let panelMode = 'inbox';
 let layoutMode = 'split';
@@ -783,209 +780,228 @@ function writeLocalCache() {
   localStorage.setItem('archInboxUpdatedAt', String(inboxUpdatedAt));
   localStorage.setItem('archNotesUpdatedAt', String(notesUpdatedAt));
 }
+// ─── 데이터 계층 (Phase 1-3: 새 테이블 기반) ────────────────────────────────
+// spaces/tasks/notes/app_events를 로그인 세션 access_token으로 읽고 쓴다.
+// RLS가 본인 행만 허용하므로 user_id는 JWT sub와 같아야 한다.
+// settings JSON 동기화는 제거됐다. localStorage는 오프라인 캐시로만 쓴다.
+function isUuid(v) {
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v || '');
+}
+function currentUserId() {
+  return authSession?.user?.id || _jwtPayload(authSession?.access_token)?.sub || null;
+}
+async function sbRest(path, options = {}) {
+  const res = await fetch(`${_sbUrl}/rest/v1/${path}`, {
+    ...options,
+    headers: { ..._sbHeaders(), ...(options.headers || {}) },
+  });
+  if (!res.ok) throw new Error(`Supabase ${res.status}: ${await res.text()}`);
+  if (res.status === 204) return null;
+  const text = await res.text();
+  return text ? JSON.parse(text) : null;
+}
+function resolveSpaceUuid(spaceId) {
+  if (!spaceId) return null;
+  const found = spaces.find(sp => sp.id === spaceId || sp.legacyId === spaceId);
+  return found && isUuid(found.id) ? found.id : null;
+}
 function persistLocal() {
   localStateUpdatedAt = Date.now();
   writeLocalCache();
-  scheduleCloudSave();
 }
-function scheduleCloudSave() {
-  clearTimeout(cloudSaveTimer);
-  cloudSaveTimer = setTimeout(() => { persistCloud().catch(() => {}); }, 400);
-}
-function snapshotState() {
-  return {
-    spaces, inbox, notes, eventMeta,
-    completedIds: [...completedIds],
-    updatedAt: localStateUpdatedAt,
-    spacesUpdatedAt,
-    eventMetaUpdatedAt,
-    inboxUpdatedAt,
-    notesUpdatedAt,
-    completedMap,
-    completedMapUpdatedAt,
-    deletedSpaceIds,
-  };
-}
-function spacePayload() {
-  return {
-    items: (spaces || []).map(s => ({
-      id: s.id,
-      name: s.name,
-      color: s.color,
-      updatedAt: Number(s.updatedAt || spacesUpdatedAt || 0) || undefined,
-    })),
-    updatedAt: Number(spacesUpdatedAt || 0),
-    deletedIds: deletedSpaceIds || {},
-  };
-}
+function scheduleCloudSave() { /* settings 동기화 제거됨. 저장은 각 persist*Now가 담당한다. */ }
 function ensureSelectedSpace() {
-  if (!spaces.some(s => s.id === selectedSpaceId)) selectedSpaceId = spaces[0]?.id || 'personal';
-  if (activeSpaceId && !spaces.some(s => s.id === activeSpaceId)) activeSpaceId = null;
-}
-function applySpacePayload(payload) {
-  if (!payload || !Array.isArray(payload.items)) return;
-  spaces = payload.items.map(s => ({
-    id: s.id,
-    name: s.name,
-    color: s.color,
-    updatedAt: Number(s.updatedAt || payload.updatedAt || 0) || undefined,
-  }));
-  spacesUpdatedAt = Number(payload.updatedAt || 0);
-  deletedSpaceIds = payload.deletedIds || payload.deletedSpaceIds || {};
-  ensureSelectedSpace();
-}
-function mergeById(preferred, fallback) {
-  const map = new Map();
-  (fallback || []).forEach(item => { if (item?.id) map.set(item.id, item); });
-  (preferred || []).forEach(item => { if (item?.id) map.set(item.id, item); });
-  return [...map.values()];
-}
-function mergeAppState(local, cloud) {
-  const cloudAt = Number(cloud.updatedAt || 0);
-  const localAt = Number(local.updatedAt || 0);
-  return {
-    spaces: local.spaces,
-    spacesUpdatedAt: local.spacesUpdatedAt,
-    deletedSpaceIds: local.deletedSpaceIds,
-    eventMeta: local.eventMeta,
-    eventMetaUpdatedAt: local.eventMetaUpdatedAt,
-    inbox: local.inbox,
-    notes: local.notes,
-    inboxUpdatedAt: local.inboxUpdatedAt,
-    notesUpdatedAt: local.notesUpdatedAt,
-    completedMap: local.completedMap,
-    completedMapUpdatedAt: local.completedMapUpdatedAt,
-    completedIds: [...new Set(Object.keys(local.completedMap || {}).filter(id => local.completedMap[id]?.completed))],
-    updatedAt: Math.max(localAt, cloudAt),
+  const resolve = (id) => {
+    if (!id) return null;
+    const found = spaces.find(sp => sp.id === id || sp.legacyId === id);
+    return found ? found.id : null;
   };
+  selectedSpaceId = resolve(selectedSpaceId) || spaces[0]?.id || null;
+  if (activeSpaceId) activeSpaceId = resolve(activeSpaceId);
 }
-function applyMergedState(merged) {
-  localStateUpdatedAt = Number(merged.updatedAt || localStateUpdatedAt || 0);
+function syncCompletedIdsFromMap() {
+  completedIds = new Set(Object.keys(completedMap || {}).filter(id => completedMap[id]?.completed));
 }
-async function fetchSetting(key) {
-  const res = await fetch(`${_sbUrl}/rest/v1/settings?key=eq.${encodeURIComponent(key)}&select=value`, { headers: _sbHeaders() });
-  if (!res.ok) throw new Error(`settings ${res.status}`);
-  const rows = await res.json();
-  return rows.length ? parseSetting(rows[0].value) : null;
+function rememberEventSpace(id, spaceId) {
+  if (!id || !spaceId) return;
+  eventMeta[id] = { ...(eventMeta[id] || {}), spaceId, updatedAt: Date.now() };
 }
-async function upsertSetting(key, obj) {
-  const value = JSON.stringify(obj);
-  const body = JSON.stringify({ key, value });
-  const post = await fetch(`${_sbUrl}/rest/v1/settings`, {
-    method: 'POST',
-    headers: { ..._sbHeaders(), Prefer: 'resolution=merge-duplicates,return=minimal' },
-    body,
-  });
-  if (post.ok) return true;
-  const patch = await fetch(`${_sbUrl}/rest/v1/settings?key=eq.${encodeURIComponent(key)}`, {
-    method: 'PATCH',
-    headers: { ..._sbHeaders(), Prefer: 'return=minimal' },
-    body: JSON.stringify({ value }),
-  });
-  return patch.ok;
+function withSavedSpace(saved, spaceId) {
+  const row = saved && typeof saved === 'object' ? saved : {};
+  if (spaceId) row.spaceId = spaceId;
+  if (row.id) rememberEventSpace(row.id, row.spaceId || spaceId);
+  return row;
 }
-async function fetchCloudState() {
-  return fetchSetting('app_state');
+
+// 전체 목록을 테이블과 맞춘다 (단일 사용자 전제, 기존 JSON 덮어쓰기와 같은 수준).
+async function syncTable(table, rows, existingQuery) {
+  if (rows.length) {
+    await sbRest(`${table}?on_conflict=id`, {
+      method: 'POST',
+      headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
+      body: JSON.stringify(rows),
+    });
+  }
+  const existing = await sbRest(`${table}?select=id&${existingQuery}`);
+  const keep = new Set(rows.map(r => r.id));
+  const stale = (existing || []).map(r => r.id).filter(id => !keep.has(id));
+  if (stale.length) {
+    await sbRest(`${table}?id=in.(${stale.join(',')})`, {
+      method: 'DELETE',
+      headers: { Prefer: 'return=minimal' },
+    });
+  }
 }
-async function writeCloudState(state) {
-  const ok = await upsertSetting('app_state', state);
-  supabaseHasSettings = ok;
-  return ok;
-}
-async function persistCloud() {
-  if (!_sbUrl || !_sbKey || supabaseHasSettings === false) return;
-  if (cloudSyncBusy) { scheduleCloudSave(); return; }
-  cloudSyncBusy = true;
+async function persistSpacesNow() {
+  spacesUpdatedAt = Date.now();
+  writeLocalCache();
   try {
-    const cloud = (await fetchCloudState()) || {};
-    supabaseHasSettings = true;
-    const merged = mergeAppState(snapshotState(), cloud);
-    applyMergedState(merged);
+    const rows = spaces.map((sp, i) => {
+      if (!isUuid(sp.id)) sp.id = uid();
+      if (!sp.legacyId) sp.legacyId = 'space:' + sp.id;
+      return {
+        id: sp.id, user_id: currentUserId(), legacy_id: sp.legacyId,
+        name: sp.name, color: sp.color, sort_order: i,
+      };
+    });
+    await syncTable('spaces', rows, 'order=sort_order.asc');
     writeLocalCache();
-    await writeCloudState(merged);
-  } catch {
-    supabaseHasSettings = false;
-  } finally {
-    cloudSyncBusy = false;
+  } catch (e) {
+    showToast('스페이스 저장에 실패했습니다. 네트워크 후 다시 시도하세요', 5000);
   }
 }
-async function loadSpacesFromCloud() {
-  if (!_sbUrl || !_sbKey) return;
-  let remote = await fetchSetting('app_spaces');
-  if (!remote || !Array.isArray(remote.items)) {
-    const app = await fetchSetting('app_state');
-    if (app && Array.isArray(app.spaces)) {
-      remote = {
-        items: app.spaces,
-        updatedAt: Number(app.spacesUpdatedAt || app.updatedAt || 0),
-        deletedIds: app.deletedSpaceIds || {},
+async function persistInboxNow() {
+  inboxUpdatedAt = Date.now();
+  writeLocalCache();
+  try {
+    const rows = inbox.map(item => {
+      if (!isUuid(item.id)) item.id = uid();
+      if (!item.legacyId) item.legacyId = 'inbox:' + item.id;
+      return {
+        id: item.id, user_id: currentUserId(), legacy_id: item.legacyId,
+        space_id: resolveSpaceUuid(item.spaceId),
+        title: item.title, note: item.note || null,
+        status: item.completed ? 'done' : 'inbox',
+        priority: ['high', 'mid', 'low'].includes(item.priority) ? item.priority : 'mid',
+        completed_at: item.completed ? new Date().toISOString() : null,
       };
-    }
-  }
-  const localAt = Number(spacesUpdatedAt || 0);
-  const remoteAt = Number(remote?.updatedAt || 0);
-  const remoteItems = Array.isArray(remote?.items) ? remote.items : null;
-  const localIsDefault = !spaces.length || (spaces.length === 4 && spaces.every(s => ['work','personal','study','rest'].includes(s.id)));
-  const shouldTakeRemote = remoteItems && (
-    remoteAt > localAt
-    || (localAt === 0 && remoteItems.length)
-    || (remoteAt >= localAt && localIsDefault && remoteItems.some(s => !['work','personal','study','rest'].includes(s.id)))
-  );
-  if (shouldTakeRemote) {
-    applySpacePayload(remote);
+    });
+    // 미래의 scheduled 태스크(Phase 3)를 지우지 않도록 legacy_id 있는 행만 정리한다.
+    await syncTable('tasks', rows, 'legacy_id=not.is.null&status=in.(inbox,done)');
     writeLocalCache();
-    return true;
+  } catch {
+    showToast('Inbox 저장에 실패했습니다. 네트워크 후 다시 시도하세요', 5000);
   }
-  if (!remoteItems || localAt > remoteAt) {
-    await upsertSetting('app_spaces', spacePayload());
+}
+async function persistNotesNow() {
+  notesUpdatedAt = Date.now();
+  writeLocalCache();
+  try {
+    const rows = notes.map(n => {
+      if (!isUuid(n.id)) n.id = uid();
+      if (!n.legacyId) n.legacyId = 'note:' + n.id;
+      return {
+        id: n.id, user_id: currentUserId(), legacy_id: n.legacyId,
+        space_id: resolveSpaceUuid(n.spaceId),
+        title: n.title, body: n.body || null,
+      };
+    });
+    await syncTable('notes', rows, 'legacy_id=not.is.null');
+    writeLocalCache();
+  } catch {
+    showToast('Notes 저장에 실패했습니다. 네트워크 후 다시 시도하세요', 5000);
   }
-  return false;
+}
+// 외부 캘린더(gcal/icloud) 일정의 스페이스 배정·완료 상태는
+// app_events의 source 행에 메타로 보관한다.
+async function persistEventMetaNow() {
+  eventMetaUpdatedAt = Date.now();
+  writeLocalCache();
+  if (!_sbUrl || !_sbKey || !currentUserId()) return;
+  try {
+    const rows = Object.entries(eventMeta).map(([id, meta]) => {
+      const ev = [...gcalEvents, ...icloudEvents].find(e => e.id === id);
+      if (!ev || !meta?.spaceId && completedMap[id] == null) return null;
+      const completed = completedMap[id]?.completed ?? meta.completed ?? ev.completed;
+      return {
+        ..._toDb({ ...ev, spaceId: meta.spaceId, completed: !!completed }),
+        source: id.startsWith('gcal_') ? 'gcal' : 'icloud',
+        source_id: ev.gcalId || ev.icloudId || id,
+        legacy_id: id,
+      };
+    }).filter(Boolean);
+    if (rows.length) {
+      await sbRest('app_events?on_conflict=user_id,source,source_id', {
+        method: 'POST',
+        headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
+        body: JSON.stringify(rows),
+      });
+    }
+    const existing = await sbRest('app_events?select=legacy_id&source=neq.local&legacy_id=not.is.null');
+    const keep = new Set(Object.keys(eventMeta));
+    const stale = (existing || []).map(r => r.legacy_id).filter(id => id && !keep.has(id));
+    if (stale.length) {
+      const list = stale.map(id => '"' + id.replace(/"/g, '') + '"').join(',');
+      await sbRest(`app_events?source=neq.local&legacy_id=in.(${encodeURIComponent(list)})`, {
+        method: 'DELETE',
+        headers: { Prefer: 'return=minimal' },
+      });
+    }
+  } catch {}
+}
+async function persistCompletedNow() {
+  // 로컬 일정은 toggleCompleted가 app_events.completed를 직접 PATCH하고,
+  // 외부 일정은 persistEventMetaNow가 메타 행에 기록한다.
+  completedMapUpdatedAt = Date.now();
+  syncCompletedIdsFromMap();
+  writeLocalCache();
+  return true;
+}
+async function loadCloudState() {
+  if (!_sbUrl || !_sbKey || !currentUserId()) return;
+  const [spaceRows, taskRows, noteRows, metaRows] = await Promise.all([
+    sbRest('spaces?select=id,legacy_id,name,color,sort_order&order=sort_order.asc,created_at.asc'),
+    sbRest('tasks?select=id,legacy_id,space_id,title,note,status,priority,created_at&legacy_id=not.is.null&status=in.(inbox,done)&order=created_at.desc'),
+    sbRest('notes?select=id,legacy_id,space_id,title,body,created_at&legacy_id=not.is.null&order=created_at.desc'),
+    sbRest('app_events?select=legacy_id,space_id,completed&source=neq.local&legacy_id=not.is.null'),
+  ]);
+  spaces = (spaceRows || []).map(r => ({
+    id: r.id, legacyId: r.legacy_id, name: r.name, color: r.color,
+  }));
+  ensureSelectedSpace();
+  inbox = (taskRows || []).map(r => ({
+    id: r.id, legacyId: r.legacy_id, title: r.title, note: r.note,
+    spaceId: r.space_id, completed: r.status === 'done',
+    priority: r.priority, createdAt: Date.parse(r.created_at) || Date.now(),
+  }));
+  notes = (noteRows || []).map(r => ({
+    id: r.id, legacyId: r.legacy_id, title: r.title, body: r.body || '',
+    spaceId: r.space_id, createdAt: Date.parse(r.created_at) || Date.now(),
+  }));
+  eventMeta = {};
+  completedMap = {};
+  (metaRows || []).forEach(r => {
+    if (!r.legacy_id) return;
+    eventMeta[r.legacy_id] = { spaceId: r.space_id, completed: !!r.completed, updatedAt: 1 };
+    completedMap[r.legacy_id] = { completed: !!r.completed, updatedAt: 1 };
+  });
+  syncCompletedIdsFromMap();
+  writeLocalCache();
 }
 async function pullCloudState() {
-  if (!_sbUrl || !_sbKey || supabaseHasSettings === false || cloudSyncBusy) return;
+  if (!_sbUrl || !_sbKey || cloudSyncBusy || !currentUserId()) return;
   if (document.activeElement && document.getElementById('spaceSettings')?.contains(document.activeElement)) return;
   cloudSyncBusy = true;
   try {
-    const spacesChanged = await loadSpacesFromCloud();
-    const metaChanged = await loadEventMetaFromCloud();
-    const listsChanged = await loadInboxNotesFromCloud();
-    const completedChanged = await loadCompletedFromCloud();
-    const cloud = await fetchCloudState();
-    supabaseHasSettings = true;
-    if (cloud) {
-      const merged = mergeAppState(snapshotState(), cloud);
-      applyMergedState(merged);
-      writeLocalCache();
-    }
-    if (spacesChanged || metaChanged || listsChanged || completedChanged) {
+    const before = JSON.stringify([spaces, inbox, notes, eventMeta]);
+    await loadCloudState();
+    if (before !== JSON.stringify([spaces, inbox, notes, eventMeta])) {
       renderSpaces();
       renderSpacePicker();
       renderAll();
     }
-  } catch {
-    supabaseHasSettings = false;
-  } finally {
+  } catch {} finally {
     cloudSyncBusy = false;
-  }
-}
-async function loadCloudState() {
-  if (!_sbUrl || !_sbKey) return;
-  try {
-    const cloud = await fetchCloudState();
-    supabaseHasSettings = true;
-    if (!cloud) await writeCloudState(snapshotState());
-    else {
-      const merged = mergeAppState(snapshotState(), cloud);
-      applyMergedState(merged);
-      writeLocalCache();
-      await writeCloudState(merged);
-    }
-    await loadSpacesFromCloud();
-    await loadEventMetaFromCloud();
-    await loadInboxNotesFromCloud();
-    await loadCompletedFromCloud();
-  } catch {
-    supabaseHasSettings = false;
   }
 }
 function startCloudSync() {
@@ -998,218 +1014,23 @@ function startCloudSync() {
   });
   window.addEventListener('focus', () => { pullCloudState().catch(() => {}); });
 }
-async function persistSpacesNow() {
-  spacesUpdatedAt = Date.now();
-  writeLocalCache();
-  try {
-    const ok = await upsertSetting('app_spaces', spacePayload());
-    if (!ok) throw new Error('spaces upsert failed');
-    supabaseHasSettings = true;
-  } catch (e) {
-    showToast('스페이스 저장에 실패했습니다. 네트워크 후 다시 시도하세요', 5000);
-  }
-}
-function listPayload(items, updatedAt) {
-  return { items: items || [], updatedAt: Number(updatedAt || 0) };
-}
-async function resolveNamedList(key, localItems, localAt, fallbackField) {
-  let remote = await fetchSetting(key);
-  if (!remote || !Array.isArray(remote.items)) {
-    const app = await fetchSetting('app_state');
-    if (app && Array.isArray(app[fallbackField])) {
-      remote = { items: app[fallbackField], updatedAt: Number(app.updatedAt || 0) };
-    }
-  }
-  const remoteItems = Array.isArray(remote?.items) ? remote.items : null;
-  const remoteAt = Number(remote?.updatedAt || 0);
-  const local = localItems || [];
-  if (remoteItems && remoteAt > localAt && !(localAt === 0 && local.length)) {
-    return { items: remoteItems, updatedAt: remoteAt, changed: true, push: false };
-  }
-  if (!remoteItems || localAt > remoteAt || (localAt === 0 && local.length)) {
-    return { items: local, updatedAt: localAt || Date.now(), changed: false, push: true };
-  }
-  return { items: local, updatedAt: localAt, changed: false, push: false };
-}
-async function loadInboxNotesFromCloud() {
-  if (!_sbUrl || !_sbKey) return false;
-  const inboxRes = await resolveNamedList('app_inbox', inbox, Number(inboxUpdatedAt || 0), 'inbox');
-  const notesRes = await resolveNamedList('app_notes', notes, Number(notesUpdatedAt || 0), 'notes');
-  let changed = false;
-  if (inboxRes.changed) { inbox = inboxRes.items; inboxUpdatedAt = inboxRes.updatedAt; changed = true; }
-  if (notesRes.changed) { notes = notesRes.items; notesUpdatedAt = notesRes.updatedAt; changed = true; }
-  if (changed) writeLocalCache();
-  if (inboxRes.push) await upsertSetting('app_inbox', listPayload(inbox, inboxUpdatedAt || inboxRes.updatedAt));
-  if (notesRes.push) await upsertSetting('app_notes', listPayload(notes, notesUpdatedAt || notesRes.updatedAt));
-  if (inboxRes.push && !inboxUpdatedAt) { inboxUpdatedAt = inboxRes.updatedAt; writeLocalCache(); }
-  if (notesRes.push && !notesUpdatedAt) { notesUpdatedAt = notesRes.updatedAt; writeLocalCache(); }
-  return changed;
-}
-async function persistInboxNow() {
-  inboxUpdatedAt = Date.now();
-  writeLocalCache();
-  try {
-    const ok = await upsertSetting('app_inbox', listPayload(inbox, inboxUpdatedAt));
-    if (!ok) throw new Error('inbox upsert failed');
-    supabaseHasSettings = true;
-  } catch {
-    showToast('Inbox 저장에 실패했습니다. 네트워크 후 다시 시도하세요', 5000);
-  }
-}
-async function persistNotesNow() {
-  notesUpdatedAt = Date.now();
-  writeLocalCache();
-  try {
-    const ok = await upsertSetting('app_notes', listPayload(notes, notesUpdatedAt));
-    if (!ok) throw new Error('notes upsert failed');
-    supabaseHasSettings = true;
-  } catch {
-    showToast('Notes 저장에 실패했습니다. 네트워크 후 다시 시도하세요', 5000);
-  }
-}
-function eventMetaPayload() {
-  return { items: eventMeta || {}, updatedAt: Number(eventMetaUpdatedAt || 0) };
-}
-function mergeEventMetaMaps(localItems, remoteItems) {
-  const local = localItems || {};
-  const remote = remoteItems || {};
-  const ids = new Set([...Object.keys(local), ...Object.keys(remote)]);
-  const items = {};
-  ids.forEach(id => {
-    const l = local[id];
-    const r = remote[id];
-    if (!l) items[id] = r;
-    else if (!r) items[id] = l;
-    else items[id] = Number(l.updatedAt || 0) >= Number(r.updatedAt || 0) ? l : r;
-  });
-  return items;
-}
-async function loadEventMetaFromCloud() {
-  if (!_sbUrl || !_sbKey) return false;
-  let remote = await fetchSetting('app_event_meta');
-  if (!remote || typeof remote !== 'object') remote = {};
-  if (!remote.items) {
-    const app = await fetchSetting('app_state');
-    if (app && app.eventMeta && typeof app.eventMeta === 'object') {
-      remote = { items: app.eventMeta, updatedAt: Number(app.eventMetaUpdatedAt || app.updatedAt || 0) };
-    }
-  }
-  const remoteItems = remote.items && typeof remote.items === 'object' ? remote.items : {};
-  const before = JSON.stringify(eventMeta);
-  eventMeta = mergeEventMetaMaps(eventMeta, remoteItems);
-  foldCompletedFromMeta();
-  eventMetaUpdatedAt = Math.max(
-    Number(eventMetaUpdatedAt || 0),
-    Number(remote.updatedAt || 0),
-    ...Object.values(eventMeta).map(v => Number(v?.updatedAt || 0)),
-  );
-  writeLocalCache();
-  const localAt = Number(eventMetaUpdatedAt || 0);
-  const remoteAt = Number(remote.updatedAt || 0);
-  if (!remote.items || localAt > remoteAt) {
-    await upsertSetting('app_event_meta', eventMetaPayload());
-  }
-  return before !== JSON.stringify(eventMeta);
-}
-async function persistEventMetaNow() {
-  eventMetaUpdatedAt = Date.now();
-  writeLocalCache();
-  try {
-    const ok = await upsertSetting('app_event_meta', eventMetaPayload());
-    if (!ok) throw new Error('event meta upsert failed');
-    supabaseHasSettings = true;
-  } catch {}
-}
-function rememberEventSpace(id, spaceId) {
-  if (!id || !spaceId) return;
-  eventMeta[id] = { ...(eventMeta[id] || {}), spaceId, updatedAt: Date.now() };
-}
-function withSavedSpace(saved, spaceId) {
-  const row = saved && typeof saved === 'object' ? saved : {};
-  if (spaceId) row.spaceId = spaceId;
-  if (row.id) rememberEventSpace(row.id, row.spaceId || spaceId);
-  return row;
-}
-function syncCompletedIdsFromMap() {
-  completedIds = new Set(Object.keys(completedMap || {}).filter(id => completedMap[id]?.completed));
-}
-function completedPayload() {
-  return { items: completedMap || {}, updatedAt: Number(completedMapUpdatedAt || 0) };
-}
-function idsToCompletedMap(ids, updatedAt) {
-  const items = {};
-  (ids || []).forEach(id => { if (id) items[id] = { completed: true, updatedAt: Number(updatedAt || 1) }; });
-  return items;
-}
-async function loadCompletedFromCloud() {
-  if (!_sbUrl || !_sbKey) return false;
-  let remote = await fetchSetting('app_completed');
-  const remoteItems = (remote && typeof remote === 'object' && remote.items && typeof remote.items === 'object')
-    ? remote.items
-    : {};
-  if (!Object.keys(remoteItems).length) {
-    const app = await fetchSetting('app_state');
-    const legacyIds = app && Array.isArray(app.completedIds) ? app.completedIds : [];
-    legacyIds.forEach(id => {
-      if (id && completedMap[id] == null && remoteItems[id] == null) {
-        remoteItems[id] = { completed: true, updatedAt: 0 };
-      }
-    });
-  }
-  const before = JSON.stringify(completedMap);
-  completedMap = mergeEventMetaMaps(completedMap, remoteItems);
-  foldCompletedFromMeta();
-  completedMapUpdatedAt = Math.max(
-    Number(completedMapUpdatedAt || 0),
-    ...Object.values(completedMap).map(v => Number(v?.updatedAt || 0)),
-    0
-  );
-  syncCompletedIdsFromMap();
-  applyCompletedToEvents();
-  writeLocalCache();
-  await upsertSetting('app_completed', completedPayload());
-  return before !== JSON.stringify(completedMap);
-}
-async function persistCompletedNow() {
-  completedMapUpdatedAt = Date.now();
-  syncCompletedIdsFromMap();
-  writeLocalCache();
-  try {
-    const ok = await upsertSetting('app_completed', completedPayload());
-    if (ok) supabaseHasSettings = true;
-    return ok;
-  } catch {
-    return false;
-  }
-}
-function foldCompletedFromMeta() {
-  Object.entries(eventMeta || {}).forEach(([id, meta]) => {
-    if (!meta || meta.completed === undefined || !meta.completedUpdatedAt) return;
-    const rec = completedMap[id];
-    if (!rec || Number(meta.completedUpdatedAt) >= Number(rec.updatedAt || 0)) {
-      completedMap[id] = { completed: !!meta.completed, updatedAt: Number(meta.completedUpdatedAt) };
-    }
-  });
-}
 function applyCompletedToEvents() {
   [events, gcalEvents, icloudEvents].forEach(list => {
     list.forEach(e => { e.completed = isCompleted(e); });
   });
 }
 function spaceOf(id) { return spaces.find(s => s.id === id) || spaces[0] || DEFAULT_SPACES[1]; }
-function itemSpace(e) { return spaceOf((e && (e.spaceId || eventMeta[e.id]?.spaceId)) || 'personal'); }
+function itemSpace(e) { return spaceOf(e && (e.spaceId || eventMeta[e.id]?.spaceId)); }
 function isCompleted(e) {
   if (!e) return false;
   const rec = completedMap[e.id];
   if (rec) return !!rec.completed;
-  const meta = eventMeta[e.id];
-  if (meta && meta.completedUpdatedAt) return !!meta.completed;
   return !!e.completed;
 }
 function allEvents() {
   return [...events, ...gcalEvents, ...icloudEvents].map(e => ({
-    ...e, spaceId: e.spaceId || eventMeta[e.id]?.spaceId || 'personal', completed: isCompleted(e),
-    endDate: normalizedEndDate({ date: e.date, endDate: e.endDate ?? eventMeta[e.id]?.endDate }),
+    ...e, spaceId: e.spaceId || eventMeta[e.id]?.spaceId || null, completed: isCompleted(e),
+    endDate: normalizedEndDate(e),
   }));
 }
 function visibleEvents() {
@@ -1225,7 +1046,7 @@ function sourceInfo(e) {
   return { cls: '', badge: '' };
 }
 
-function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 8); }
+function uid() { return crypto.randomUUID ? crypto.randomUUID() : 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, c => { const r = Math.random() * 16 | 0; return (c === 'x' ? r : (r & 0x3 | 0x8)).toString(16); }); }
 function fmtDate(d) { return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`; }
 function fmtTime(h, m) { return `${String(h).padStart(2,'0')}:${String(m).padStart(2,'0')}`; }
 function parseTime(str) { if (!str) return null; const [h,m] = str.split(':').map(Number); return h*60+m; }
@@ -1290,11 +1111,17 @@ function cleanAuthHash() {
     history.replaceState(null, '', location.pathname + location.search);
   }
 }
-function _jwtEmail(token) {
+function _jwtPayload(token) {
   try {
-    const payload = JSON.parse(atob(token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/')));
-    return payload.email || '';
-  } catch { return ''; }
+    const b64 = token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
+    const padded = b64 + '='.repeat((4 - b64.length % 4) % 4);
+    return JSON.parse(decodeURIComponent(escape(atob(padded))));
+  } catch { return null; }
+}
+function _jwtEmail(token) { return _jwtPayload(token)?.email || ''; }
+function _sessionUser(token, email) {
+  const payload = _jwtPayload(token);
+  return { id: payload?.sub || null, email: email || payload?.email || '' };
 }
 function _saveSession(session) {
   authSession = session;
@@ -1309,7 +1136,7 @@ function _sessionFromHash() {
     access_token: accessToken,
     refresh_token: params.get('refresh_token') || '',
     expires_at: Number(params.get('expires_at')) || Math.floor(Date.now() / 1000) + Number(params.get('expires_in') || 3600),
-    user: { email: _jwtEmail(accessToken) },
+    user: _sessionUser(accessToken),
   };
 }
 async function _refreshSession(session) {
@@ -1326,7 +1153,7 @@ async function _refreshSession(session) {
       access_token: data.access_token,
       refresh_token: data.refresh_token || session.refresh_token,
       expires_at: data.expires_at || Math.floor(Date.now() / 1000) + (data.expires_in || 3600),
-      user: { email: data.user?.email || _jwtEmail(data.access_token) },
+      user: { id: data.user?.id || _jwtPayload(data.access_token)?.sub || null, email: data.user?.email || _jwtEmail(data.access_token) },
     };
   } catch { return null; }
 }
@@ -1340,6 +1167,7 @@ async function initAuth() {
   if (session && session.expires_at && session.expires_at * 1000 < Date.now() + 60000) {
     session = await _refreshSession(session);
   }
+  if (session && !session.user?.id) session.user = _sessionUser(session.access_token, session.user?.email);
   _saveSession(session);
   authChecked = true;
   cleanAuthHash();
@@ -1369,23 +1197,63 @@ async function signOut() {
   updateAuthUI();
   showToast('로그아웃했습니다');
 }
-function _toFront(e) {
-  return { id:e.id, title:e.title, date:e.date, time:e.time, endTime:e.end_time, endDate:e.end_date, location:e.location, note:e.note, priority:['high','mid','low'].includes(e.priority)?e.priority:'mid', completed:!!e.completed };
+// app_events 행 ↔ 프론트 형태(date/time/endTime/endDate) 변환.
+// starts_at/ends_at은 timestamptz, 표시는 Asia/Seoul 기준이다.
+function seoulParts(iso) {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Seoul', year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+  }).formatToParts(new Date(iso));
+  const get = (t) => parts.find(p => p.type === t)?.value || '00';
+  const hour = get('hour') === '24' ? '00' : get('hour');
+  return { date: `${get('year')}-${get('month')}-${get('day')}`, time: `${hour}:${get('minute')}` };
+}
+function _toFront(row) {
+  if (!row || !row.starts_at) return row;
+  const start = seoulParts(row.starts_at);
+  const end = seoulParts(row.ends_at);
+  const allDay = !!row.all_day;
+  let endDate = null;
+  if (allDay) {
+    const last = shiftDateStr(end.date, -1);
+    if (last > start.date) endDate = last;
+  } else if (end.date > start.date) {
+    endDate = end.date;
+  }
+  return {
+    id: row.id, title: row.title, date: start.date,
+    time: allDay ? null : start.time,
+    endTime: allDay ? null : end.time,
+    endDate, location: row.location, note: row.note,
+    priority: ['high', 'mid', 'low'].includes(row.priority) ? row.priority : 'mid',
+    completed: !!row.completed, spaceId: row.space_id || null,
+  };
 }
 function _toDb(e) {
-  const row = { id:e.id, title:e.title, date:e.date, time:e.time, end_time:e.endTime, location:e.location, note:e.note, priority:e.priority||'mid' };
-  if (supabaseHasCompleted) row.completed = !!e.completed;
-  if (supabaseHasEndDate) row.end_date = normalizedEndDate(e);
+  const allDay = !e.time;
+  const startMs = Date.parse(`${e.date}T${e.time || '00:00'}:00+09:00`);
+  let endMs;
+  if (allDay) {
+    endMs = Date.parse(`${shiftDateStr(normalizedEndDate(e) || e.date, 1)}T00:00:00+09:00`);
+  } else if (!e.endTime) {
+    endMs = startMs + 3600000;
+  } else {
+    endMs = Date.parse(`${normalizedEndDate(e) || e.date}T${e.endTime}:00+09:00`);
+    if (endMs < startMs) endMs += 86400000;
+    else if (endMs === startMs) endMs += 3600000;
+  }
+  const row = {
+    user_id: currentUserId(),
+    space_id: resolveSpaceUuid(e.spaceId),
+    title: e.title, location: e.location || null, note: e.note || null,
+    starts_at: new Date(startMs).toISOString(),
+    ends_at: new Date(endMs).toISOString(),
+    all_day: allDay, timezone: 'Asia/Seoul',
+    priority: ['high', 'mid', 'low'].includes(e.priority) ? e.priority : 'mid',
+    completed: !!e.completed, source: 'local',
+  };
+  if (isUuid(e.id)) row.id = e.id;
   return row;
-}
-// events 테이블에 end_date 컬럼이 없으면 기간 종료일을 eventMeta에 보관한다.
-function rememberEndDate(id, e) {
-  if (!id) return;
-  const meta = { ...(eventMeta[id] || {}) };
-  if (supabaseHasEndDate) delete meta.endDate;
-  else meta.endDate = normalizedEndDate(e);
-  meta.updatedAt = Date.now();
-  eventMeta[id] = meta;
 }
 
 // ─── 기간(여러 날) 일정 헬퍼 ───────────────────────────────────────────────
@@ -1476,18 +1344,9 @@ async function loadEvents() {
     const signedIn = await initAuth();
     if (!signedIn) { setSaveStatus('error', '로그인 필요'); return; }
     appDataLoaded = true;
-    const probe = await fetch(`${_sbUrl}/rest/v1/events?select=completed&limit=1`, { headers: _sbHeaders() });
-    supabaseHasCompleted = probe.ok;
-    const probeEnd = await fetch(`${_sbUrl}/rest/v1/events?select=end_date&limit=1`, { headers: _sbHeaders() });
-    supabaseHasEndDate = probeEnd.ok;
-    const res = await fetch(`${_sbUrl}/rest/v1/events?order=date.asc,time.asc`, { headers: _sbHeaders() });
-    if (!res.ok) throw new Error(`Supabase ${res.status}: ${await res.text()}`);
-    events = (await res.json()).map(_toFront);
-    events.forEach(e => {
-      if (e.completed && completedMap[e.id] == null) completedMap[e.id] = { completed: true, updatedAt: 1 };
-    });
-    syncCompletedIdsFromMap();
     await loadCloudState();
+    const rows = await sbRest('app_events?select=id,space_id,title,location,note,starts_at,ends_at,all_day,priority,completed&source=eq.local&order=starts_at.asc');
+    events = (rows || []).map(_toFront);
     applyCompletedToEvents();
     startCloudSync();
     setSaveStatus('ok', `${events.length}개 일정 · 동기화됨`);
@@ -1504,16 +1363,11 @@ async function loadEvents() {
 async function apiCreate(event) {
   setSaveStatus('saving', '저장 중…');
   try {
-    if (!event.id) event.id = uid();
-    const res = await fetch(`${_sbUrl}/rest/v1/events`, { method:'POST', headers:_sbHeaders(), body: JSON.stringify(_toDb(event)) });
-    if (!res.ok) throw new Error(`Supabase ${res.status}`);
-    const saved = _toFront((await res.json())[0] || event);
-    saved.spaceId = event.spaceId;
+    if (!isUuid(event.id)) event.id = uid();
+    const rows = await sbRest('app_events', { method: 'POST', body: JSON.stringify(_toDb(event)) });
+    const saved = _toFront(rows?.[0]) || event;
     events.push(saved);
-    if (event.spaceId) eventMeta[saved.id] = { ...(eventMeta[saved.id]||{}), spaceId: event.spaceId, updatedAt: Date.now() };
-    rememberEndDate(saved.id, event);
     persistLocal();
-    persistEventMetaNow();
     setSaveStatus('ok', `${events.length}개 일정`);
     return saved;
   } catch(e) { setSaveStatus('error', '저장 실패'); throw e; }
@@ -1522,15 +1376,13 @@ async function apiUpdate(id, event) {
   setSaveStatus('saving', '수정 중…');
   try {
     event.id = id;
-    const res = await fetch(`${_sbUrl}/rest/v1/events?id=eq.${id}`, { method:'PATCH', headers:_sbHeaders(), body: JSON.stringify(_toDb(event)) });
-    if (!res.ok) throw new Error(`Supabase ${res.status}`);
-    const saved = _toFront((await res.json())[0] || event);
+    const rows = await sbRest(`app_events?id=eq.${encodeURIComponent(id)}`, {
+      method: 'PATCH', body: JSON.stringify(_toDb(event)),
+    });
+    const saved = _toFront(rows?.[0]) || event;
     const idx = events.findIndex(e => e.id === id);
     if (idx >= 0) events[idx] = saved;
-    if (event.spaceId) eventMeta[id] = { ...(eventMeta[id]||{}), spaceId: event.spaceId, updatedAt: Date.now() };
-    rememberEndDate(id, event);
     persistLocal();
-    persistEventMetaNow();
     setSaveStatus('ok', `${events.length}개 일정`);
     return saved;
   } catch(e) { setSaveStatus('error', '수정 실패'); throw e; }
@@ -1538,10 +1390,13 @@ async function apiUpdate(id, event) {
 async function apiDelete(id) {
   setSaveStatus('saving', '삭제 중…');
   try {
-    const res = await fetch(`${_sbUrl}/rest/v1/events?id=eq.${id}`, { method:'DELETE', headers:_sbHeaders() });
-    if (!res.ok) throw new Error(`Supabase ${res.status}`);
+    await sbRest(`app_events?id=eq.${encodeURIComponent(id)}`, {
+      method: 'DELETE', headers: { Prefer: 'return=minimal' },
+    });
     events = events.filter(e => e.id !== id);
-    delete eventMeta[id]; persistLocal(); persistEventMetaNow();
+    delete completedMap[id];
+    syncCompletedIdsFromMap();
+    persistLocal();
     setSaveStatus('ok', `${events.length}개 일정`);
   } catch(e) { setSaveStatus('error', '삭제 실패'); throw e; }
 }
@@ -1948,7 +1803,7 @@ async function dropInbox(e, dateStr, timeStr) {
 }
 
 function openAddModal() {
-  editingEventId=null; selectedPriority='mid'; selectedSpaceId = activeSpaceId || 'personal';
+  editingEventId=null; selectedPriority='mid'; selectedSpaceId = activeSpaceId || spaces[0]?.id || null;
   document.getElementById('modalTitle').textContent='시간 블록';
   document.getElementById('eventTitle').value='';
   document.getElementById('eventDate').value=fmtDate(currentDate);
@@ -2079,17 +1934,26 @@ async function saveEvent(){
 async function toggleCompleted(id, checked) {
   const now = Date.now();
   completedMap[id] = { completed: !!checked, updatedAt: now };
-  eventMeta[id] = { ...(eventMeta[id] || {}), completed: !!checked, completedUpdatedAt: now, updatedAt: now };
+  const local = events.find(e => e.id === id);
+  if (!local) {
+    eventMeta[id] = { ...(eventMeta[id] || {}), completed: !!checked, updatedAt: now };
+  }
   syncCompletedIdsFromMap();
   applyCompletedToEvents();
   writeLocalCache();
   renderAll();
   if (document.getElementById('detailModal').style.display==='flex' && currentEventId===id) showDetail(id);
   await persistCompletedNow();
-  await persistEventMetaNow();
-  const local = events.find(e => e.id === id);
-  if (local && supabaseHasCompleted && _sbUrl && _sbKey) {
-    try { await fetch(`${_sbUrl}/rest/v1/events?id=eq.${encodeURIComponent(id)}`, { method:'PATCH', headers:_sbHeaders(), body: JSON.stringify({ completed: !!checked }) }); } catch {}
+  if (local) {
+    local.completed = !!checked;
+    try {
+      await sbRest(`app_events?id=eq.${encodeURIComponent(id)}`, {
+        method: 'PATCH', headers: { Prefer: 'return=minimal' },
+        body: JSON.stringify({ completed: !!checked }),
+      });
+    } catch { showToast('완료 상태 저장에 실패했습니다', 5000); }
+  } else {
+    await persistEventMetaNow();
   }
 }
 
@@ -2137,7 +2001,7 @@ async function deleteCurrentEvent(){
 }
 function editCurrentEvent(){
   const e=allEvents().find(ev=>ev.id===currentEventId); if(!e) return;
-  closeModal('detailModal'); editingEventId=e.id; selectedSpaceId=e.spaceId||'personal';
+  closeModal('detailModal'); editingEventId=e.id; selectedSpaceId=e.spaceId||spaces[0]?.id||null;
   document.getElementById('modalTitle').textContent='블록 수정';
   document.getElementById('eventTitle').value=e.title;
   document.getElementById('eventDate').value=e.date;
