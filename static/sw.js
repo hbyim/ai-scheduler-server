@@ -1,5 +1,5 @@
 // AI 일정관리 Service Worker
-const CACHE_NAME = 'ai-scheduler-v11';
+const CACHE_NAME = 'ai-scheduler-v12';
 const APP_ASSETS = ['/', '/manifest.json', '/icon-192.png', '/icon-512.png'];
 
 self.addEventListener('install', event => {
@@ -44,6 +44,8 @@ self.addEventListener('fetch', event => {
   if (event.request.method !== 'GET') return;
   const url = new URL(event.request.url);
   if (url.pathname.startsWith('/api/') || url.pathname.includes('/.netlify/functions/')) return;
+  // API/외부 도메인 요청은 캐시하지 않는다 (Supabase REST 조회가 옛 결과로 고정되는 문제 방지)
+  if (url.origin !== self.location.origin) return;
 
   const isHtml = event.request.mode === 'navigate'
     || url.pathname.endsWith('/')
