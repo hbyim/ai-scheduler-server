@@ -624,7 +624,7 @@
         <h4>계정</h4>
         <div class="muted" id="authAccountEmail" style="margin-bottom:8px">로그인 정보를 확인하는 중…</div>
         <button class="ghost" id="authLogoutBtn" onclick="signOut()" style="display:none">로그아웃</button>
-        <div class="muted" style="margin-top:8px">빌드 2026-12-15b</div>
+        <div class="muted" style="margin-top:8px">빌드 2026-12-15c</div>
       </div>
       <div class="set-card">
         <h4>Supabase</h4>
@@ -697,6 +697,7 @@ let cloudSaveTimer = null;
 let cloudSyncBusy = false;
 let cloudPullTimer = null;
 let cloudSyncBound = false;
+let cloudMutationUntil = 0; // 로컬 변경 직후 pull이 옛 데이터를 되살리지 않게 막는 시각
 let spaces = [];
 let inbox = [];
 let notes = [];
@@ -855,6 +856,7 @@ async function syncTable(table, rows, existingQuery) {
   }
 }
 async function persistSpacesNow() {
+  cloudMutationUntil = Date.now() + 15000;
   spacesUpdatedAt = Date.now();
   writeLocalCache();
   try {
@@ -873,6 +875,7 @@ async function persistSpacesNow() {
   }
 }
 async function persistInboxNow() {
+  cloudMutationUntil = Date.now() + 15000;
   inboxUpdatedAt = Date.now();
   writeLocalCache();
   try {
@@ -896,6 +899,7 @@ async function persistInboxNow() {
   }
 }
 async function persistNotesNow() {
+  cloudMutationUntil = Date.now() + 15000;
   notesUpdatedAt = Date.now();
   writeLocalCache();
   try {
@@ -917,6 +921,7 @@ async function persistNotesNow() {
 // 외부 캘린더(gcal/icloud) 일정의 스페이스 배정·완료 상태는
 // app_events의 source 행에 메타로 보관한다.
 async function persistEventMetaNow() {
+  cloudMutationUntil = Date.now() + 15000;
   eventMetaUpdatedAt = Date.now();
   writeLocalCache();
   if (!_sbUrl || !_sbKey || !currentUserId()) return;
@@ -992,6 +997,7 @@ async function loadCloudState() {
 }
 async function pullCloudState() {
   if (!_sbUrl || !_sbKey || cloudSyncBusy || !currentUserId()) return;
+  if (Date.now() < cloudMutationUntil) return;
   if (document.activeElement && document.getElementById('spaceSettings')?.contains(document.activeElement)) return;
   cloudSyncBusy = true;
   try {
