@@ -1927,7 +1927,7 @@ async function saveEvent(){
       await apiCreate(evt);
     }
     closeModal('addModal'); renderAll(); showToast(editingEventId?'수정했습니다':'블록을 추가했습니다');
-  } catch(e){ showToast('저장 실패: '+e.message); }
+  } catch(e){ showToast('저장 실패: '+e.message, 15000); setSaveStatus('error', '저장 실패: '+e.message); }
   finally { saveBtn.disabled=false; saveBtn.textContent='저장'; }
 }
 
@@ -1951,7 +1951,7 @@ async function toggleCompleted(id, checked) {
         method: 'PATCH', headers: { Prefer: 'return=minimal' },
         body: JSON.stringify({ completed: !!checked }),
       });
-    } catch { showToast('완료 상태 저장에 실패했습니다', 5000); }
+    } catch(e) { showToast('완료 상태 저장 실패: '+e.message, 15000); setSaveStatus('error', '완료 저장 실패: '+e.message); }
   } else {
     await persistEventMetaNow();
   }
