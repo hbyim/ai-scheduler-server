@@ -620,11 +620,27 @@
           <div id="icloudStatusText" class="muted" style="margin-top:8px">Netlify에 설정한 연동 토큰을 입력하세요.</div>
         </div>
       </div>
+      <!-- AI 연동 토큰 -->
+      <div class="set-card">
+        <h4>AI 연동 토큰</h4>
+        <div class="muted" style="margin-bottom:8px">Muse·Claude가 일정 API와 MCP로 일정을 조회·추가·수정할 때 쓰는 개인 액세스 토큰입니다. 토큰 원문은 발급 직후 한 번만 표시되고, 서버에는 해시만 저장됩니다.</div>
+        <div class="row" style="margin-bottom:8px">
+          <input class="fi" id="apiTokenName" placeholder="토큰 이름 (예: Muse, Claude)" autocomplete="off">
+        </div>
+        <button class="primary" onclick="issueApiToken()">토큰 발급</button>
+        <div id="apiTokenIssued" style="display:none;margin-top:10px">
+          <div class="muted" style="margin-bottom:6px">지금 복사해 두세요. 이 창을 닫으면 다시 볼 수 없습니다.</div>
+          <input class="fi" id="apiTokenValue" readonly style="margin-bottom:6px;font-family:monospace">
+          <button class="ghost" onclick="copyApiToken()">복사</button>
+        </div>
+        <div id="apiTokenList" style="margin-top:10px"></div>
+        <div class="muted" id="apiTokenStatus" style="margin-top:8px"></div>
+      </div>
       <div class="set-card">
         <h4>계정</h4>
         <div class="muted" id="authAccountEmail" style="margin-bottom:8px">로그인 정보를 확인하는 중…</div>
         <button class="ghost" id="authLogoutBtn" onclick="signOut()" style="display:none">로그아웃</button>
-        <div class="muted" style="margin-top:8px">빌드 2026-12-15f</div>
+        <div class="muted" style="margin-top:8px">빌드 2026-12-19a</div>
       </div>
       <div class="set-card">
         <h4>Supabase</h4>
@@ -1858,7 +1874,85 @@ function openSettings(){
   const saved=document.getElementById('icloudTokenSaved');
   if (saved) saved.textContent = icloudToken() ? '연동 토큰이 이 브라우저에 저장되어 있습니다.' : '';
   loadGoogleOAuthForm();
+  loadApiTokens();
   document.getElementById('settingsModal').style.display='flex';
+}
+// ─── AI 연동 토큰 ───────────────────────────────────────────────────────────
+// 원문은 브라우저에서 생성해 한 번만 보여주고, DB에는 SHA-256 해시만 저장한다.
+async function sha256Hex(text) {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+  return [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, '0')).join('');
+}
+function generateApiToken() {
+  const bytes = new Uint8Array(32);
+  crypto.getRandomValues(bytes);
+  const b64 = btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  return 'ais_' + b64;
+}
+async function loadApiTokens() {
+  const list = document.getElementById('apiTokenList');
+  const status = document.getElementById('apiTokenStatus');
+  if (!list || !currentUserId()) return;
+  try {
+    const rows = await sbRest('api_tokens?select=id,name,scopes,created_at,last_used_at,revoked_at&order=created_at.desc');
+    const fmt = (iso) => iso ? new Date(iso).toLocaleString('ko-KR') : '없음';
+    list.innerHTML = (rows || []).map(t => `
+      <div style="display:flex;align-items:center;gap:8px;margin-bottom:6px;${t.revoked_at ? 'opacity:.5' : ''}">
+        <div style="flex:1">
+          <div>${escapeHtml(t.name)}${t.revoked_at ? ' (폐기됨)' : ''}</div>
+          <div class="muted">생성 ${escapeHtml(fmt(t.created_at))} · 마지막 사용 ${escapeHtml(fmt(t.last_used_at))}</div>
+        </div>
+        ${t.revoked_at ? '' : `<button class="ghost" onclick="revokeApiToken('${escapeInlineJs(t.id)}')">폐기</button>`}
+      </div>`).join('') || '<div class="muted">발급된 토큰이 없습니다</div>';
+    if (status) status.textContent = '';
+  } catch (e) {
+    if (status) status.textContent = '토큰 목록을 불러오지 못했습니다. 마이그레이션(005_api_tokens.sql) 실행 여부를 확인하세요.';
+  }
+}
+async function issueApiToken() {
+  const nameInput = document.getElementById('apiTokenName');
+  const name = (nameInput.value || '').trim() || 'AI 연동';
+  const raw = generateApiToken();
+  try {
+    await sbRest('api_tokens', {
+      method: 'POST',
+      headers: { Prefer: 'return=minimal' },
+      body: JSON.stringify({
+        user_id: currentUserId(), name,
+        token_hash: await sha256Hex(raw), scopes: ['read', 'write'],
+      }),
+    });
+    nameInput.value = '';
+    document.getElementById('apiTokenValue').value = raw;
+    document.getElementById('apiTokenIssued').style.display = '';
+    showToast('토큰이 발급됐습니다. 지금 복사해 두세요');
+    loadApiTokens();
+  } catch (e) {
+    showToast('토큰 발급 실패: ' + e.message, 8000);
+  }
+}
+async function copyApiToken() {
+  const value = document.getElementById('apiTokenValue').value;
+  try {
+    await navigator.clipboard.writeText(value);
+    showToast('토큰을 복사했습니다');
+  } catch {
+    document.getElementById('apiTokenValue').select();
+    showToast('복사에 실패했습니다. 직접 선택해 복사하세요');
+  }
+}
+async function revokeApiToken(id) {
+  try {
+    await sbRest(`api_tokens?id=eq.${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      headers: { Prefer: 'return=minimal' },
+      body: JSON.stringify({ revoked_at: new Date().toISOString() }),
+    });
+    showToast('토큰을 폐기했습니다');
+    loadApiTokens();
+  } catch (e) {
+    showToast('토큰 폐기 실패: ' + e.message, 8000);
+  }
 }
 function selectPriority(p){ selectedPriority=p; ['high','mid','low'].forEach(x=>{ const el=document.getElementById('pri-'+x); if(el) el.classList.toggle('active', x===p); }); }
 function toggleAllDayFields(){
