@@ -145,3 +145,60 @@ node --test tests/*.test.js
 
 프론트엔드는 정적 파일이라 로컬 서버로 `static/`을 열면 되지만,
 `/api/config`와 프록시 함수는 Netlify 환경(또는 `netlify dev`)에서만 동작한다.
+
+---
+
+## AI 연동 (Muse·Claude 일정 접근)
+
+AI 클라이언트가 개인 액세스 토큰으로 일정을 조회하고, 일정 추가·수정·삭제와
+Inbox 할 일 추가·완료를 할 수 있다. 아침 브리핑용 묶음 조회도 제공한다.
+
+### 준비
+
+1. Supabase SQL Editor에서 `supabase/migrations/005_api_tokens.sql`을 실행한다.
+2. 앱 설정 화면의 **AI 연동 토큰** 섹션에서 토큰을 발급한다.
+   토큰 원문은 발급 직후 한 번만 표시되며, DB에는 SHA-256 해시만 저장된다.
+   클라이언트마다 토큰을 따로 발급하면 개별 폐기가 쉽다.
+3. 토큰은 `Authorization: Bearer <토큰>` 헤더로만 전달한다.
+   URL 쿼리나 코드 저장소에 넣지 않는다.
+
+### REST API (`/api/ai/*`)
+
+| 메서드 | 경로 | 설명 |
+|---|---|---|
+| GET | `/api/ai/briefing?date=YYYY-MM-DD` | 해당 날짜(Asia/Seoul) 일정 + 미완료 Inbox + Notes + 스페이스 |
+| GET | `/api/ai/events?from&to&q` | 기간/검색 조회 (Google·iCloud 일정 포함, `source` 표시) |
+| POST | `/api/ai/events` | 일정 생성 (`title`, `date` 필수; `time` 없으면 종일) |
+| PATCH | `/api/ai/events/:id` | 일정 부분 수정 (`completed` 포함) |
+| DELETE | `/api/ai/events/:id` | 일정 삭제 |
+| GET | `/api/ai/tasks?status=inbox` | Inbox 할 일 조회 |
+| POST | `/api/ai/tasks` | 할 일 추가 |
+| PATCH | `/api/ai/tasks/:id` | 할 일 수정/완료 (`completed: true`) |
+
+시간은 `date`/`time`/`endTime`/`endDate` 형식(Asia/Seoul)으로 주고받는다.
+스페이스는 `spaceName`(예: 개인) 또는 `spaceId`로 지정한다.
+Google/iCloud 캘린더 일정은 조회만 가능하고 수정·삭제는 403으로 막힌다.
+
+```bash
+curl -H "Authorization: Bearer $AI_SCHEDULER_TOKEN" \
+  "https://yimschedulers.netlify.app/api/ai/briefing"
+```
+
+### MCP 서버 (`/api/mcp`)
+
+Claude 등 MCP 클라이언트에서 Streamable HTTP MCP 서버로 연결한다.
+
+- URL: `https://yimschedulers.netlify.app/api/mcp`
+- 헤더: `Authorization: Bearer <토큰>`
+- 도구: `get_briefing`, `list_events`, `create_event`, `update_event`,
+  `delete_event`(삭제 전 사용자 확인 필요), `list_tasks`, `create_task`,
+  `complete_task`
+
+Muse 커넥터로 연결할 때도 같은 URL과 헤더를 사용한다. 토큰 값은
+커넥터의 비밀 저장소에만 넣고 채팅이나 문서에 적지 않는다.
+
+### 보안 주의
+
+- 토큰은 읽기+쓰기 권한을 모두 가지므로 비밀번호처럼 취급한다.
+- 유출이 의심되면 앱 설정 화면에서 즉시 폐기하고 새로 발급한다.
+- 토큰 원문은 서버 로그·응답에 남지 않으며, DB에는 해시만 있다.
