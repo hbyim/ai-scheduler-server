@@ -192,3 +192,43 @@ test('listed iCloud resources can be updated and deleted directly', async t => {
   assert.equal(deleteCalls[4].options.method, 'DELETE');
   assert.equal(deleteCalls[4].options.headers['If-Match'], '"etag-delete"');
 });
+
+test('반복 일정 생성 시 ICS에 RRULE이 들어가고 조회 시 recurrence로 돌아온다', async t => {
+  const originalFetch = global.fetch;
+  const originalEnv = { ...process.env };
+  process.env.ICLOUD_EMAIL = 'user@example.com';
+  process.env.ICLOUD_APP_PASSWORD = 'app-password';
+  process.env.ICLOUD_PROXY_TOKEN = TOKEN;
+  process.env.ICLOUD_CALDAV_URL = 'https://caldav.icloud.com/';
+  delete process.env.ICLOUD_CALENDAR_NAME;
+  t.after(() => { global.fetch = originalFetch; process.env = originalEnv; });
+
+  const createCalls = installFetchMock([
+    ...discoveryQueue(),
+    textResponse('', 201, { ETag: '"etag-new"' }),
+  ]);
+  const createResult = await handler(netlifyEvent('/.netlify/functions/icloud/events', 'POST', {
+    title: '주간미팅', date: '2026-12-21', time: '10:00', endTime: '11:00',
+    recurrence: { freq: 'weekly', interval: 1, byWeekday: [1], until: null, count: null, exceptions: [] },
+  }));
+  assert.equal(createResult.statusCode, 201);
+  assert.match(createCalls[3].options.body, /RRULE:FREQ=WEEKLY;BYDAY=MO/);
+
+  const recurringIcs = createCalls[3].options.body.replace(
+    /UID:.*/, `UID:${UID}`,
+  );
+  const listReport = `<?xml version="1.0"?>
+  <d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
+    <d:response>
+      <d:href>/calendars/user/home/existing-event.ics</d:href>
+      <d:getetag>&quot;etag-list&quot;</d:getetag>
+      <c:calendar-data><![CDATA[${recurringIcs}]]></c:calendar-data>
+    </d:response>
+  </d:multistatus>`;
+  installFetchMock([...discoveryQueue(), xmlResponse(listReport)]);
+  const listResult = await handler(netlifyEvent('/.netlify/functions/icloud/events', 'GET'));
+  const listed = JSON.parse(listResult.body)[0];
+  assert.deepEqual(listed.recurrence, {
+    freq: 'weekly', interval: 1, byWeekday: [1], until: null, count: null, exceptions: [],
+  });
+});

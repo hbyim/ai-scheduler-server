@@ -282,8 +282,10 @@ function eventToApi(row, spaceNames = {}) {
     source: row.source || 'local',
     spaceId: row.space_id || null,
     spaceName: row.space_id ? (spaceNames[row.space_id] || null) : null,
-    recurrence: row.recurrence || null,
-    reminderMinutes: Array.isArray(row.reminder_minutes) ? row.reminder_minutes : [],
+    // 외부 캘린더 메타 행의 recurrence/reminder는 복사본이라 노출하지 않는다.
+    recurrence: row.source && row.source !== 'local' ? null : (row.recurrence || null),
+    reminderMinutes: row.source && row.source !== 'local'
+      ? [] : (Array.isArray(row.reminder_minutes) ? row.reminder_minutes : []),
   };
 }
 

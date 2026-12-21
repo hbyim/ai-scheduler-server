@@ -560,7 +560,7 @@
       </div>
       <div class="fg"><label class="fl">노트</label><input class="fi" id="eventNote" placeholder="메모"></div>
       <div id="recurrenceGroup">
-        <div class="fg"><label class="fl">반복 <span style="font-weight:400">(앱 일정에만 적용)</span></label>
+        <div class="fg"><label class="fl">반복</label>
           <div class="row">
             <select class="fi" id="eventRecFreq" onchange="onRecFreqChange()">
               <option value="">반복 없음</option>
@@ -696,7 +696,7 @@
         <h4>계정</h4>
         <div class="muted" id="authAccountEmail" style="margin-bottom:8px">로그인 정보를 확인하는 중…</div>
         <button class="ghost" id="authLogoutBtn" onclick="signOut()" style="display:none">로그아웃</button>
-        <div class="muted" style="margin-top:8px">빌드 2026-12-21b</div>
+        <div class="muted" style="margin-top:8px">빌드 2026-12-21c</div>
       </div>
       <div class="set-card">
         <h4>Supabase</h4>
@@ -1010,13 +1010,18 @@ async function persistEventMetaNow() {
   if (!_sbUrl || !_sbKey || !currentUserId()) return;
   try {
     const rows = Object.entries(eventMeta).map(([id, meta]) => {
-      const ev = [...gcalEvents, ...icloudEvents].find(e => e.id === id);
-      if (!ev || !meta?.spaceId && completedMap[id] == null) return null;
+      const masterId = id.includes('@') ? id.split('@')[0] : id;
+      const master = [...gcalEvents, ...icloudEvents].find(e => e.id === masterId);
+      if (!master || !meta?.spaceId && completedMap[id] == null) return null;
+      const occDate = id.includes('@') ? id.split('@')[1] : null;
+      const ev = occDate ? { ...master, date: occDate, endDate: null } : master;
       const completed = completedMap[id]?.completed ?? meta.completed ?? ev.completed;
       return {
-        ..._toDb({ ...ev, spaceId: meta.spaceId, completed: !!completed }),
+        // 메타 행에 recurrence/reminder를 복사하면 AI API에 유령 일정으로
+        // 나오므로 비운다. 반복의 원본은 외부 캘린더다.
+        ..._toDb({ ...ev, spaceId: meta.spaceId, completed: !!completed, recurrence: null, reminderMinutes: [] }),
         source: id.startsWith('gcal_') ? 'gcal' : 'icloud',
-        source_id: ev.gcalId || ev.icloudId || id,
+        source_id: (ev.gcalId || ev.icloudId || masterId) + (occDate ? '@' + occDate : ''),
         legacy_id: id,
       };
     }).filter(Boolean);
@@ -1146,20 +1151,23 @@ function expandMasterOccurrences(master, range) {
 }
 function allEvents() {
   const range = expansionRange();
-  const local = [];
-  events.forEach(e => {
-    if (e.recurrence) local.push(...expandMasterOccurrences(e, range));
-    else local.push(e);
+  const expanded = [];
+  // 로컬·iCloud 마스터는 recurrence를 들고 오므로 여기서 펼친다.
+  // Google은 singleEvents 조회로 occurrence가 이미 펼쳐져 온다.
+  [...events, ...gcalEvents, ...icloudEvents].forEach(e => {
+    if (e.recurrence && !e.isOccurrence) expanded.push(...expandMasterOccurrences(e, range));
+    else expanded.push(e);
   });
-  return [...local, ...gcalEvents, ...icloudEvents].map(e => ({
-    ...e, spaceId: e.spaceId || eventMeta[e.id]?.spaceId || null,
-    completed: e.isOccurrence ? false : isCompleted(e),
+  return expanded.map(e => ({
+    ...e, spaceId: e.spaceId || eventMeta[e.id]?.spaceId || eventMeta[e.masterId]?.spaceId || null,
+    completed: isCompleted(e),
     endDate: normalizedEndDate(e),
   }));
 }
 function masterOf(occurrenceId) {
   const masterId = String(occurrenceId || '').split('@')[0];
-  return events.find(e => e.id === masterId && e.recurrence) || null;
+  return [...events, ...gcalEvents, ...icloudEvents]
+    .find(e => e.id === masterId && e.recurrence) || null;
 }
 function isOccurrenceId(id) { return typeof id === 'string' && id.includes('@'); }
 function visibleEvents() {
@@ -2090,7 +2098,12 @@ async function dropOnDay(e, dateStr) {
   if (inboxId) return dropInbox(e, dateStr, timeStr);
   if (eventId) {
     const ev = allEvents().find(x => x.id === eventId);
-    if (!ev || ev.source) return;
+    if (!ev) return;
+    if (ev.source) {
+      try { await moveExternalEvent(ev, dateStr, timeStr); renderAll(); }
+      catch (err) { showToast('이동 실패: ' + err.message, 8000); }
+      return;
+    }
     if (ev.isOccurrence) {
       const dur = (parseTime(ev.endTime) || parseTime(ev.time) + 60) - (parseTime(ev.time) || 0);
       const start = parseTime(timeStr);
@@ -2386,6 +2399,65 @@ async function detachOccurrence(occ, overrides = {}) {
   };
   return apiCreate(copy);
 }
+// iCloud 마스터를 수정된 recurrence로 다시 저장한다 (EXDATE/UNTIL 반영).
+async function updateICloudMaster(master, recurrence) {
+  const res = await icloudFetch(`/api/icloud/events/${encodeURIComponent(master.icloudId)}`, {
+    method: 'PUT', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...master, recurrence, icloudResource: master.icloudResource, icloudEtag: master.icloudEtag }),
+  });
+  if (!res.ok) await throwICloudRequestError(res, 'iCloud 반복 일정 수정 실패');
+  const saved = withSavedSpace(await readICloudJson(res), master.spaceId);
+  const idx = icloudEvents.findIndex(e => e.id === master.id);
+  if (idx >= 0) icloudEvents[idx] = saved;
+  return saved;
+}
+async function addICloudException(master, dateStr) {
+  const exceptions = [...new Set([...(master.recurrence?.exceptions || []), dateStr])].sort();
+  return updateICloudMaster(master, { ...master.recurrence, exceptions });
+}
+// 외부 일정 드래그 이동. occurrence는 그 날짜만 분리해 옮긴다.
+async function moveExternalEvent(ev, dateStr, timeStr) {
+  const dur = (parseTime(ev.endTime) || parseTime(ev.time) + 60) - (parseTime(ev.time) || 0);
+  const start = parseTime(timeStr);
+  const end = start + (dur > 0 ? dur : 60);
+  const span = normalizedEndDate(ev) ? dateDiffDays(ev.date, ev.endDate) : 0;
+  const moved = {
+    ...ev, date: dateStr, endDate: span ? shiftDateStr(dateStr, span) : null,
+    time: timeStr, endTime: fmtTime(Math.floor(end / 60) % 24, end % 60),
+  };
+  if (ev.source === 'gcal') {
+    // occurrence면 인스턴스만, 마스터면 시리즈 전체가 이동한다.
+    const res = await gcalFetch(`/api/gcal/events/${ev.gcalId}`, {
+      method: 'PUT', body: JSON.stringify({ ...moved, recurrence: ev.isOccurrence ? null : ev.recurrence }),
+    });
+    if (!res.ok) throw new Error(`gcal update ${res.status}`);
+    await loadGCalEvents();
+    showToast(ev.isOccurrence ? '이 일정만 이동했습니다' : '이동했습니다');
+    return;
+  }
+  if (ev.isOccurrence) {
+    const master = masterOf(ev.id);
+    if (!master) throw new Error('반복 일정을 찾을 수 없습니다');
+    await addICloudException(master, ev.occurrenceDate);
+    const res = await icloudFetch('/api/icloud/events', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...moved, recurrence: null }),
+    });
+    if (!res.ok) await throwICloudRequestError(res, 'iCloud 일정 이동 실패');
+    icloudEvents.push(withSavedSpace(await readICloudJson(res), ev.spaceId));
+    await persistEventMetaNow();
+    showToast('이 일정만 이동했습니다');
+    return;
+  }
+  const res = await icloudFetch(`/api/icloud/events/${encodeURIComponent(ev.icloudId)}`, {
+    method: 'PUT', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...moved, icloudResource: ev.icloudResource, icloudEtag: ev.icloudEtag }),
+  });
+  if (!res.ok) await throwICloudRequestError(res, 'iCloud 일정 수정 실패');
+  const idx = icloudEvents.findIndex(e => e.id === ev.id);
+  if (idx >= 0) icloudEvents[idx] = withSavedSpace(await readICloudJson(res), ev.spaceId);
+  showToast('이동했습니다');
+}
 async function saveEvent(){
   const title=document.getElementById('eventTitle').value.trim();
   const date=document.getElementById('eventDate').value;
@@ -2400,7 +2472,7 @@ async function saveEvent(){
   const saveBtn=document.getElementById('saveBtn');
   saveBtn.disabled=true; saveBtn.textContent='저장 중…';
   try {
-    const existingMaster = editingEventId ? events.find(e => e.id === editingEventId) : null;
+    const existingMaster = editingEventId ? [...events, ...gcalEvents, ...icloudEvents].find(e => e.id === editingEventId) : null;
     const evt={ id: editingEventId||uid(), title, date, endDate, time, endTime,
       location: document.getElementById('eventLocation').value.trim()||null,
       note: document.getElementById('eventNote').value.trim()||null,
@@ -2408,7 +2480,10 @@ async function saveEvent(){
       recurrence: editingOccurrence ? null : collectRecurrence(date, existingMaster?.recurrence),
       reminderMinutes: [...selectedReminders].sort((a, b) => a - b),
       completed: editingEventId ? isCompleted({ id: editingEventId }) : false };
-    if (evt.recurrence && !recurrenceColsSupported) {
+    const saveTargetValue = document.getElementById('saveTarget')?.value || 'local';
+    const isLocalSave = !editingEventId?.startsWith('gcal_') && !editingEventId?.startsWith('icloud_')
+      && (editingOccurrence || saveTargetValue === 'local');
+    if (evt.recurrence && isLocalSave && !recurrenceColsSupported) {
       throw new Error('반복 일정은 DB 마이그레이션(006_recurrence_reminders.sql) 실행 후 저장할 수 있습니다');
     }
     if (editingEventId && editingEventId.startsWith('gcal_')) {
@@ -2418,6 +2493,16 @@ async function saveEvent(){
       const idx = gcalEvents.findIndex(e => e.id === editingEventId);
       const saved = withSavedSpace(await res.json(), evt.spaceId);
       if (idx>=0) gcalEvents[idx]=saved;
+      await persistEventMetaNow();
+      await loadGCalEvents();
+    } else if (editingEventId && editingEventId.startsWith('icloud_') && editingOccurrence) {
+      const master = masterOf(editingEventId);
+      if (!master) throw new Error('반복 일정을 찾을 수 없습니다');
+      await addICloudException(master, editingOccurrence.date);
+      const res = await icloudFetch('/api/icloud/events', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ ...evt, recurrence: null }) });
+      if (!res.ok) await throwICloudRequestError(res, 'iCloud 일정 수정 실패');
+      icloudEvents.push(withSavedSpace(await readICloudJson(res), evt.spaceId));
+      editingOccurrence = null;
       await persistEventMetaNow();
     } else if (editingEventId && editingEventId.startsWith('icloud_')) {
       const icloudEv = icloudEvents.find(e => e.id === editingEventId);
@@ -2441,6 +2526,7 @@ async function saveEvent(){
       if (!res.ok) throw new Error(`gcal create ${res.status}`);
       gcalEvents.push(withSavedSpace(await res.json(), evt.spaceId));
       await persistEventMetaNow();
+      await loadGCalEvents();
     } else if ((document.getElementById('saveTarget')?.value || 'local') === 'icloud' && icloudConnected) {
       const res = await icloudFetch('/api/icloud/events', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(evt) });
       if (!res.ok) throw new Error(`icloud create ${res.status}`);
@@ -2456,9 +2542,18 @@ async function saveEvent(){
 
 async function toggleCompleted(id, checked) {
   if (isOccurrenceId(id)) {
-    if (!checked) { renderAll(); return; }
     const occ = allEvents().find(e => e.id === id);
     if (!occ) return;
+    if (occ.source) {
+      const now = Date.now();
+      completedMap[id] = { completed: !!checked, updatedAt: now };
+      eventMeta[id] = { ...(eventMeta[id] || {}), spaceId: occ.spaceId || eventMeta[occ.masterId]?.spaceId || null, completed: !!checked, updatedAt: now };
+      syncCompletedIdsFromMap(); writeLocalCache(); renderAll();
+      if (document.getElementById('detailModal').style.display === 'flex' && currentEventId === id) showDetail(id);
+      await persistEventMetaNow();
+      return;
+    }
+    if (!checked) { renderAll(); return; }
     try {
       const saved = await detachOccurrence(occ, { completed: true, reminderMinutes: [] });
       completedMap[saved.id] = { completed: true, updatedAt: Date.now() };
@@ -2521,8 +2616,26 @@ function showDetail(id){
 }
 async function deleteCurrentEvent(){
   if(!currentEventId) return;
+  const currentEv = allEvents().find(ev => ev.id === currentEventId);
+  if (currentEv?.isOccurrence && currentEv.source === 'gcal') {
+    const scope = await askScope('반복 일정 삭제', [
+      { value: 'one', label: '이 일정만 삭제' },
+      { value: 'all', label: '반복 일정 전체 삭제', danger: true },
+    ]);
+    if (!scope) return;
+    try {
+      const gid = scope === 'all' ? currentEv.gcalMasterId : currentEv.gcalId;
+      const res = await gcalFetch(`/api/gcal/events/${gid}`, { method: 'DELETE' });
+      if (!res.ok) throw new Error(`gcal delete ${res.status}`);
+      if (scope === 'all') delete eventMeta[currentEv.masterId];
+      delete eventMeta[currentEventId];
+      await loadGCalEvents();
+      closeModal('detailModal'); renderAll(); showToast('삭제했습니다');
+    } catch (e) { showToast('삭제 실패: ' + e.message, 8000); }
+    return;
+  }
   if (isOccurrenceId(currentEventId)) {
-    const occ = allEvents().find(ev => ev.id === currentEventId);
+    const occ = currentEv;
     const master = masterOf(currentEventId);
     if (!occ || !master) return;
     const scope = await askScope('반복 일정 삭제', [
@@ -2532,7 +2645,18 @@ async function deleteCurrentEvent(){
     ]);
     if (!scope) return;
     try {
-      if (scope === 'one') await addException(master, occ.occurrenceDate);
+      if (master.source === 'icloud') {
+        if (scope === 'one') await addICloudException(master, occ.occurrenceDate);
+        else if (scope === 'future' && occ.occurrenceDate > master.date) {
+          await updateICloudMaster(master, { ...master.recurrence, until: shiftDateStr(occ.occurrenceDate, -1), count: null });
+        } else {
+          const res = await icloudFetch(`/api/icloud/events/${encodeURIComponent(master.icloudId)}`, { method: 'DELETE', body: JSON.stringify({ icloudResource: master.icloudResource, icloudEtag: master.icloudEtag }) });
+          if (!res.ok) await throwICloudRequestError(res, 'iCloud 일정 삭제 실패');
+          icloudEvents = icloudEvents.filter(e => e.id !== master.id);
+          delete eventMeta[master.id];
+        }
+        await persistEventMetaNow();
+      } else if (scope === 'one') await addException(master, occ.occurrenceDate);
       else if (scope === 'future') {
         if (occ.occurrenceDate <= master.date) await apiDelete(master.id);
         else await apiUpdate(master.id, { ...master, recurrence: { ...master.recurrence, until: shiftDateStr(occ.occurrenceDate, -1), count: null } });
@@ -2585,8 +2709,18 @@ async function editCurrentEvent(){
       { value: 'all', label: '반복 일정 전체 수정' },
     ]);
     if (!scope) return;
-    if (scope === 'one') editingOccurrence = { masterId: e.masterId, date: e.occurrenceDate };
-    else target = events.find(ev => ev.id === e.masterId) || e;
+    if (scope === 'one') {
+      editingOccurrence = { masterId: e.masterId, date: e.occurrenceDate };
+      target = e;
+    } else if (e.source === 'gcal') {
+      try {
+        const res = await gcalFetch(`/api/gcal/events/${e.gcalMasterId}`);
+        if (!res.ok) throw new Error(`gcal fetch ${res.status}`);
+        target = withSavedSpace(await res.json(), e.spaceId);
+      } catch (err) { showToast('반복 일정을 불러오지 못했습니다: ' + err.message, 8000); return; }
+    } else {
+      target = masterOf(e.id) || e;
+    }
   }
   closeModal('detailModal'); editingEventId=target.id; selectedSpaceId=target.spaceId||spaces[0]?.id||null;
   const dupBtn = document.getElementById('duplicateBtn');
@@ -2602,9 +2736,8 @@ async function editCurrentEvent(){
   document.getElementById('eventNote').value=target.note||'';
   document.getElementById('nlInput').value=''; document.getElementById('nlParseResult').style.display='none';
   setAllDay(!target.time); selectPriority(target.priority||'mid'); renderSpacePicker();
-  // 외부 일정과 "이 일정만 수정"에서는 반복 설정을 보여주지 않는다.
-  const isExternalTarget = target.id.startsWith('gcal_') || target.id.startsWith('icloud_');
-  document.getElementById('recurrenceGroup').style.display = (isExternalTarget || editingOccurrence) ? 'none' : '';
+  // "이 일정만 수정"에서만 반복 설정을 숨긴다. 외부 일정도 반복을 설정할 수 있다.
+  document.getElementById('recurrenceGroup').style.display = editingOccurrence ? 'none' : '';
   fillRecurrenceForm(editingOccurrence ? { ...target, recurrence: null } : target);
   const stg=document.getElementById('saveTargetGroup'); if (stg) stg.style.display='none';
   document.getElementById('addModal').style.display='flex';

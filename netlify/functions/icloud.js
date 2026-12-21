@@ -1,4 +1,5 @@
 const { randomUUID, timingSafeEqual } = require('node:crypto');
+const { recurrenceLines, parseRecurrenceLines } = require('./_rrule');
 
 const TIMEZONE = 'Asia/Seoul';
 const DEFAULT_CALDAV_URL = 'https://caldav.icloud.com/';
@@ -266,9 +267,14 @@ function parseIcsDate(property) {
   };
 }
 
+function readAllIcsLines(block, name) {
+  const pattern = new RegExp(`^${name}(?:;[^:]*)?:.*$`, 'gmi');
+  return [...block.matchAll(pattern)].map(m => m[0].trim());
+}
+
 function parseEvents(ics) {
   const unfolded = unfoldIcs(decodeXml(ics));
-  return [...unfolded.matchAll(/BEGIN:VEVENT\r?\n([\s\S]*?)END:VEVENT/gi)]
+  const events = [...unfolded.matchAll(/BEGIN:VEVENT\r?\n([\s\S]*?)END:VEVENT/gi)]
     .map(match => {
       const block = match[1];
       const uid = unescapeIcs(readIcsProperty(block, 'UID')?.value || '');
@@ -280,9 +286,21 @@ function parseEvents(ics) {
       let endDate = end.date ? (start.allDay ? addDays(end.date, -1) : end.date) : null;
       if (!endDate || endDate <= start.date) endDate = null;
 
+      const recurrence = parseRecurrenceLines([
+        ...readAllIcsLines(block, 'RRULE'),
+        ...readAllIcsLines(block, 'EXDATE'),
+      ]);
+      const recurrenceId = readIcsProperty(block, 'RECURRENCE-ID');
+      const occurrenceDate = recurrenceId ? parseIcsDate(recurrenceId).date : null;
       return {
-        id: `icloud_${uid}`,
+        id: occurrenceDate ? `icloud_${uid}@${occurrenceDate}` : `icloud_${uid}`,
         icloudId: uid,
+        ...(occurrenceDate ? {
+          isOccurrence: true,
+          masterId: `icloud_${uid}`,
+          occurrenceDate,
+        } : {}),
+        recurrence,
         title: unescapeIcs(readIcsProperty(block, 'SUMMARY')?.value || '(제목 없음)'),
         date: start.date,
         time: start.time,
@@ -296,6 +314,20 @@ function parseEvents(ics) {
       };
     })
     .filter(Boolean);
+  // RECURRENCE-ID 오버라이드가 있는 날짜는 마스터 펼침에서 제외한다.
+  const overrideDates = new Map();
+  events.filter(e => e.isOccurrence).forEach(e => {
+    if (!overrideDates.has(e.masterId)) overrideDates.set(e.masterId, []);
+    overrideDates.get(e.masterId).push(e.occurrenceDate);
+  });
+  events.forEach(e => {
+    if (!e.isOccurrence && e.recurrence && overrideDates.has(e.id)) {
+      e.recurrence.exceptions = [...new Set([
+        ...(e.recurrence.exceptions || []), ...overrideDates.get(e.id),
+      ])].sort();
+    }
+  });
+  return events;
 }
 
 function compactUtc(date) {
@@ -348,6 +380,7 @@ function buildEditableEventLines(data, uid, sequence = 0) {
     lines.push(`DTEND;VALUE=DATE:${compactLocal(addDays(lastDate, 1))}`);
   }
 
+  lines.push(...recurrenceLines(data.recurrence, data));
   return lines;
 }
 
@@ -377,6 +410,8 @@ function updateEventIcs(ics, data, uid) {
     'LAST-MODIFIED',
     'SEQUENCE',
     'X-YIM-SPACE-ID',
+    'RRULE',
+    'EXDATE',
   ]);
   let updated = false;
   const unfolded = unfoldIcs(ics);

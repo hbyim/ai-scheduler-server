@@ -1,4 +1,5 @@
 const { timingSafeEqual } = require('node:crypto');
+const { recurrenceLines, parseRecurrenceLines } = require('./_rrule');
 
 const TIMEZONE = 'Asia/Seoul';
 const GCAL_API = 'https://www.googleapis.com/calendar/v3';
@@ -196,6 +197,16 @@ function gcalToApp(ev) {
     priority: 'mid',
     source: 'gcal',
     spaceId: ev.extendedProperties?.private?.spaceId || null,
+    // singleEvents=true 조회에서는 occurrence가 이미 펼쳐져 오므로
+    // recurrence를 실으면 프론트가 다시 펼쳐 중복된다. 마스터 단건 조회
+    // (recurringEventId 없음)에서만 recurrence를 반환한다.
+    recurrence: ev.recurringEventId ? null : parseRecurrenceLines(ev.recurrence),
+    ...(ev.recurringEventId ? {
+      isOccurrence: true,
+      masterId: `gcal_${ev.recurringEventId}`,
+      gcalMasterId: ev.recurringEventId,
+      occurrenceDate: date,
+    } : {}),
   };
 }
 
@@ -237,6 +248,8 @@ function appToGcal(data) {
   if (data.spaceId) {
     body.extendedProperties = { private: { spaceId: String(data.spaceId) } };
   }
+  const lines = recurrenceLines(data.recurrence, data);
+  if (lines.length) body.recurrence = lines;
   return body;
 }
 
@@ -480,6 +493,12 @@ exports.handler = async function handler(event) {
     }
 
     const match = /^\/events\/(.+)$/.exec(route);
+    if (match && method === 'GET') {
+      const gid = decodeURIComponent(match[1]);
+      const result = await gcalRequest('GET', `/calendars/primary/events/${gid}`, accessToken);
+      if (!result.ok) { console.error('Google Calendar API error', result.status, result.json); return jsonResponse(result.status, { error: 'Google 캘린더 요청에 실패했습니다.' }, origin); }
+      return jsonResponse(200, gcalToApp(result.json), origin);
+    }
     if (match && method === 'PUT') {
       const gid = decodeURIComponent(match[1]);
       const result = await gcalRequest('PUT', `/calendars/primary/events/${gid}`, accessToken, appToGcal(data));
