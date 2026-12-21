@@ -28,7 +28,7 @@
     --rail: 64px;
     --panel-w: 300px;
     --hour-h: 56px;
-    --hour-start: 7;
+    --hour-start: 0;
     --hour-end: 24;
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -279,7 +279,15 @@
   .detail-row:last-child { border: none; }
   .muted { color: var(--muted); font-size: 11px; }
 
-  .toast { position: fixed; bottom: 22px; left: 50%; transform: translateX(-50%); background: #2c2a26; color: #fff; padding: 9px 16px; border-radius: 99px; z-index: 200; font-size: 13px; }
+  .toast { position: fixed; bottom: 22px; left: 50%; transform: translateX(-50%); background: #2c2a26; color: #fff; padding: 9px 16px; border-radius: 99px; z-index: 200; font-size: 13px; display: flex; align-items: center; gap: 12px; }
+  .toast button { border: none; background: none; color: #f0b429; font-size: 13px; font-weight: 700; cursor: pointer; padding: 2px 0; white-space: nowrap; }
+  .now-line { position: absolute; left: 0; right: 0; height: 0; border-top: 2px solid #d64541; z-index: 3; pointer-events: none; }
+  .now-line::before { content: ''; position: absolute; left: -1px; top: -5px; width: 8px; height: 8px; border-radius: 50%; background: #d64541; }
+  .search-results { display: flex; flex-direction: column; gap: 6px; max-height: 52vh; overflow-y: auto; }
+  .search-result { text-align: left; border: 1px solid var(--border); background: var(--surface); border-radius: 10px; padding: 9px 11px; cursor: pointer; color: var(--text); width: 100%; }
+  .search-result:hover { background: var(--accent-soft); }
+  .search-result .sr-title { font-weight: 600; font-size: 13px; }
+  .search-result .sr-meta { font-size: 11px; color: var(--muted); margin-top: 2px; }
   .alarm-overlay { position: fixed; inset: 0; background: rgba(44,42,38,.4); display: flex; align-items: center; justify-content: center; z-index: 300; }
   .alarm { background: var(--surface); width: 340px; max-width: 92vw; border-radius: 16px; overflow: hidden; }
   .alarm-h { background: var(--today); color: #fff; padding: 16px 18px; }
@@ -498,11 +506,22 @@
             <label><input type="checkbox" id="fltCompleted" checked onchange="applyFilters()"> 완료 일정 보기</label>
           </div>
         </div>
+        <button class="ghost" onclick="openSearch()" title="일정 검색 (/)">검색</button>
         <button class="primary" onclick="openAddModal()">+ 블록</button>
       </div>
     </header>
     <div class="cal-wrap" id="calendarView"></div>
   </main>
+</div>
+
+<div class="overlay" id="searchModal" style="display:none" onclick="closeModalOnOverlay(event)">
+  <div class="modal">
+    <div class="modal-h"><h3>일정 검색</h3><button class="icon-btn" onclick="closeModal('searchModal')">✕</button></div>
+    <div class="modal-b">
+      <input class="fi" id="searchInput" placeholder="제목·장소·노트로 검색…" autocomplete="off" oninput="renderSearchResults()">
+      <div class="search-results" id="searchResults"></div>
+    </div>
+  </div>
 </div>
 
 <div class="overlay" id="addModal" style="display:none" onclick="closeModalOnOverlay(event)">
@@ -550,9 +569,12 @@
         <input type="hidden" id="saveTarget" value="local">
       </div>
     </div>
-    <div class="modal-f">
-      <button class="ghost" onclick="closeModal('addModal')">취소</button>
-      <button class="primary" id="saveBtn" onclick="saveEvent()">저장</button>
+    <div class="modal-f" style="justify-content:space-between">
+      <button class="ghost" id="duplicateBtn" onclick="duplicateEditingEvent()" style="display:none">복제</button>
+      <div style="display:flex;gap:8px">
+        <button class="ghost" onclick="closeModal('addModal')">취소</button>
+        <button class="primary" id="saveBtn" onclick="saveEvent()">저장</button>
+      </div>
     </div>
   </div>
 </div>
@@ -565,6 +587,7 @@
       <div style="display:flex;gap:6px">
         <button class="ghost" id="deleteBtn" onclick="deleteCurrentEvent()" style="color:var(--bad)">삭제</button>
         <button class="ghost" id="editBtn" onclick="editCurrentEvent()">수정</button>
+        <button class="ghost" id="duplicateDetailBtn" onclick="duplicateCurrentEvent()">복제</button>
       </div>
       <button class="primary" onclick="closeModal('detailModal')">닫기</button>
     </div>
@@ -640,7 +663,7 @@
         <h4>계정</h4>
         <div class="muted" id="authAccountEmail" style="margin-bottom:8px">로그인 정보를 확인하는 중…</div>
         <button class="ghost" id="authLogoutBtn" onclick="signOut()" style="display:none">로그아웃</button>
-        <div class="muted" style="margin-top:8px">빌드 2026-12-19a</div>
+        <div class="muted" style="margin-top:8px">빌드 2026-12-21a</div>
       </div>
       <div class="set-card">
         <h4>Supabase</h4>
@@ -677,7 +700,7 @@
 const API_BASE = window.__API_BASE__ || '';
 const ICLOUD_API_BASE = window.__ICLOUD_API_BASE__ || API_BASE;
 const GCAL_API_BASE = window.__GCAL_API_BASE__ || API_BASE;
-const HOUR_START = 7, HOUR_END = 24, HOUR_H = 56;
+const HOUR_START = 0, HOUR_END = 24, HOUR_H = 56;
 function isNarrow() { return window.matchMedia('(max-width: 860px)').matches; }
 function isPhone() { return window.matchMedia('(max-width: 640px)').matches; }
 function hourHeight() { return isNarrow() ? 44 : HOUR_H; }
@@ -1089,6 +1112,20 @@ function showToast(msg, duration=2500) {
   const t = document.createElement('div'); t.className = 'toast'; t.textContent = msg;
   document.body.appendChild(t);
   setTimeout(() => { t.style.opacity='0'; t.style.transition='opacity .3s'; setTimeout(()=>t.remove(),300); }, duration);
+}
+function showUndoToast(msg, onUndo, duration=6000) {
+  const t = document.createElement('div'); t.className = 'toast';
+  const label = document.createElement('span'); label.textContent = msg;
+  const btn = document.createElement('button'); btn.type = 'button'; btn.textContent = '실행 취소';
+  let done = false;
+  const dismiss = () => { t.style.opacity='0'; t.style.transition='opacity .3s'; setTimeout(()=>t.remove(),300); };
+  btn.onclick = async () => {
+    if (done) return; done = true; dismiss();
+    try { await onUndo(); } catch(e) { showToast('복원 실패: ' + e.message, 8000); }
+  };
+  t.append(label, btn);
+  document.body.appendChild(t);
+  setTimeout(() => { if (!done) dismiss(); }, duration);
 }
 function getWeekStart(d){ const r=new Date(d); r.setDate(r.getDate()-r.getDay()); r.setHours(0,0,0,0); return r; }
 function addDays(d,n){ const r=new Date(d); r.setDate(r.getDate()+n); return r; }
@@ -1652,9 +1689,17 @@ function removeNoteItem(id) {
   renderPanel();
 }
 function removeInboxItem(id) {
-  inbox = inbox.filter(x => x.id !== id);
+  const index = inbox.findIndex(x => x.id === id);
+  if (index < 0) return;
+  const [removed] = inbox.splice(index, 1);
   persistInboxNow();
   renderAll();
+  showUndoToast('Inbox 항목을 삭제했습니다', async () => {
+    inbox.splice(Math.min(index, inbox.length), 0, removed);
+    await persistInboxNow();
+    renderAll();
+    showToast('복원했습니다');
+  });
 }
 function toggleInbox(id, checked) {
   const item = inbox.find(i => i.id === id);
@@ -1678,7 +1723,7 @@ function navigate(dir) {
   else currentDate.setMonth(currentDate.getMonth()+dir);
   renderAll();
 }
-function goToday(){ currentDate=new Date(); renderAll(); }
+function goToday(){ currentDate=new Date(); renderAll(); scrollToNow(); }
 function toggleFilter(){ const p=document.getElementById('filterPop'); p.style.display = p.style.display==='block'?'none':'block'; }
 function applyFilters(){ showWeekend=document.getElementById('fltWeekend').checked; showCompleted=document.getElementById('fltCompleted').checked; renderAll(); }
 function viewDates() {
@@ -1735,13 +1780,46 @@ function renderCalendar() {
     for (let h=HOUR_START;h<HOUR_END;h++) {
       html += `<div class="slot" data-date="${ds}" data-hour="${h}" onclick="openAddModalWithDate('${ds}','${fmtTime(h,0)}')"></div>`;
     }
-    visibleEvents().filter(e => e.date===ds && e.time && !isMultiDay(e)).forEach(e => html += timedBlock(e));
+    const timed = visibleEvents().filter(e => e.date===ds && e.time && !isMultiDay(e));
+    const layout = layoutTimedEvents(timed.map(e => ({ id: e.id, ...timedRange(e) })));
+    timed.forEach(e => html += timedBlock(e, layout[e.id]));
+    if (ds === today()) {
+      const now = new Date();
+      html += `<div class="now-line" data-now-line style="top:${minutesToY(now.getHours()*60 + now.getMinutes())}px"></div>`;
+    }
     html += `</div>`;
   });
   html += `</div></div>`;
   wrap.innerHTML = html;
+  if (!initialScrollDone && dates.some(d => fmtDate(d) === today())) {
+    initialScrollDone = true;
+    requestAnimationFrame(() => scrollToNow());
+  }
 }
-function timeLabel(h){ return h===0?'': (h<12? h+'am' : h===12? '12pm' : (h-12)+'pm'); }
+let initialScrollDone = false;
+function scrollToMinutes(min) {
+  const wrap = document.getElementById('calendarView');
+  const grid = wrap?.querySelector('.grid-body');
+  if (!wrap || !grid) return;
+  const gridTop = grid.getBoundingClientRect().top - wrap.getBoundingClientRect().top + wrap.scrollTop;
+  wrap.scrollTop = Math.max(0, gridTop + minutesToY(min) - wrap.clientHeight * 0.35);
+}
+function scrollToNow() {
+  const now = new Date();
+  scrollToMinutes(now.getHours() * 60 + now.getMinutes());
+}
+function updateNowLine() {
+  const lines = document.querySelectorAll('[data-now-line]');
+  if (!lines.length) {
+    // 자정을 넘겨 오늘 열이 새로 생긴 경우 등에는 다시 그린다.
+    if (currentView !== 'month' && viewDates().some(d => fmtDate(d) === today())) renderCalendar();
+    return;
+  }
+  const now = new Date();
+  const top = minutesToY(now.getHours() * 60 + now.getMinutes()) + 'px';
+  lines.forEach(el => { el.style.top = top; });
+}
+function timeLabel(h){ return h===0?'12am': (h<12? h+'am' : h===12? '12pm' : (h-12)+'pm'); }
 function alldayChip(e, ds) {
   const s=itemSpace(e), si=sourceInfo(e);
   const tip = isMultiDay(e) ? ` title="${escapeHtml(e.title)} · ${escapeHtml(periodLabel(e))}"` : '';
@@ -1749,15 +1827,47 @@ function alldayChip(e, ds) {
     <input type="checkbox" ${isCompleted(e)?'checked':''} onclick="event.stopPropagation()" onchange="toggleCompleted('${escapeInlineJs(e.id)}', this.checked)">
     <span>${escapeHtml(e.title)}${si.badge}${spanTag(e, ds)}</span></div>`;
 }
-function timedBlock(e) {
-  const s=itemSpace(e), si=sourceInfo(e);
-  const start = parseTime(e.time);
-  let end = e.endTime ? parseTime(e.endTime) : start+60;
-  if (end != null && start != null && end <= start) end += 24 * 60;
+function timedRange(e) {
+  const start = parseTime(e.time) || 0;
+  let end = e.endTime ? parseTime(e.endTime) : start + 60;
+  if (end != null && end <= start) end += 24 * 60;
   end = Math.min(end == null ? start + 60 : end, HOUR_END * 60);
+  return { start, end: Math.max(end, start + 15) };
+}
+// 겹치는 일정들을 컬럼으로 나눈다. 입력 [{id,start,end}] → {id:{col,cols}}
+function layoutTimedEvents(items) {
+  const sorted = [...items].sort((a, b) => a.start - b.start || a.end - b.end);
+  const result = {};
+  let cluster = [], clusterEnd = -Infinity;
+  const flush = () => {
+    if (!cluster.length) return;
+    const colEnds = [];
+    cluster.forEach(item => {
+      let col = colEnds.findIndex(end => end <= item.start);
+      if (col < 0) { col = colEnds.length; colEnds.push(item.end); }
+      else colEnds[col] = item.end;
+      result[item.id] = { col, cols: 1 };
+    });
+    cluster.forEach(item => { result[item.id].cols = colEnds.length; });
+    cluster = []; clusterEnd = -Infinity;
+  };
+  sorted.forEach(item => {
+    if (cluster.length && item.start >= clusterEnd) flush();
+    cluster.push(item);
+    clusterEnd = Math.max(clusterEnd, item.end);
+  });
+  flush();
+  return result;
+}
+function timedBlock(e, layout) {
+  const s=itemSpace(e), si=sourceInfo(e);
+  const { start, end } = timedRange(e);
   const top = Math.max(0, minutesToY(start));
   const height = Math.max(22, minutesToY(end) - minutesToY(start));
-  return `<div class="block ${isCompleted(e)?'completed':''}${si.cls}" style="--c:${s.color};top:${top}px;height:${height}px" onclick="showDetail('${escapeInlineJs(e.id)}');event.stopPropagation()" draggable="true" ondragstart="onEventDrag(event,'${escapeInlineJs(e.id)}')">
+  const col = layout?.col || 0, cols = layout?.cols || 1;
+  const left = `calc(${(col / cols) * 100}% + 2px)`;
+  const width = `calc(${(1 / cols) * 100}% - 4px)`;
+  return `<div class="block ${isCompleted(e)?'completed':''}${si.cls}" style="--c:${s.color};top:${top}px;height:${height}px;left:${left};width:${width};right:auto" onclick="showDetail('${escapeInlineJs(e.id)}');event.stopPropagation()" draggable="true" ondragstart="onEventDrag(event,'${escapeInlineJs(e.id)}')">
     <input type="checkbox" ${isCompleted(e)?'checked':''} onclick="event.stopPropagation()" onchange="toggleCompleted('${escapeInlineJs(e.id)}', this.checked)">
     <div><div>${escapeHtml(e.title)}${si.badge}</div><div class="t">${escapeHtml(e.time)}${e.endTime?' – '+escapeHtml(e.endTime):''}</div></div>
   </div>`;
@@ -1831,7 +1941,9 @@ async function dropInbox(e, dateStr, timeStr) {
 }
 
 function openAddModal() {
-  editingEventId=null; selectedPriority='mid'; selectedSpaceId = activeSpaceId || spaces[0]?.id || null;
+  editingEventId=null;
+  const dupBtn = document.getElementById('duplicateBtn');
+  if (dupBtn) dupBtn.style.display = 'none'; selectedPriority='mid'; selectedSpaceId = activeSpaceId || spaces[0]?.id || null;
   document.getElementById('modalTitle').textContent='시간 블록';
   document.getElementById('eventTitle').value='';
   document.getElementById('eventDate').value=fmtDate(currentDate);
@@ -2087,7 +2199,11 @@ function showDetail(id){
   document.getElementById('detailModal').style.display='flex';
 }
 async function deleteCurrentEvent(){
-  if(!currentEventId || !confirm('이 블록을 삭제할까요?')) return;
+  if(!currentEventId) return;
+  const isExternal = currentEventId.startsWith('gcal_') || currentEventId.startsWith('icloud_');
+  // 외부 캘린더 삭제는 되돌릴 수 없어 확인을 받고, 로컬 삭제는 실행 취소로 되돌린다.
+  if (isExternal && !confirm('이 블록을 삭제할까요? 외부 캘린더에서도 삭제됩니다.')) return;
+  const snapshot = isExternal ? null : { ...allEvents().find(ev => ev.id === currentEventId) };
   try {
     if (currentEventId.startsWith('gcal_')) {
       const gcalEv = gcalEvents.find(e => e.id === currentEventId);
@@ -2102,12 +2218,27 @@ async function deleteCurrentEvent(){
       icloudEvents = icloudEvents.filter(e => e.id !== currentEventId);
       delete eventMeta[currentEventId]; persistEventMetaNow();
     } else await apiDelete(currentEventId);
-    closeModal('detailModal'); renderAll(); showToast('삭제했습니다');
+    closeModal('detailModal'); renderAll();
+    if (snapshot && snapshot.id) {
+      showUndoToast('삭제했습니다', async () => {
+        const saved = await apiCreate({ ...snapshot });
+        if (snapshot.completed) {
+          completedMap[saved.id] = { completed: true, updatedAt: Date.now() };
+          syncCompletedIdsFromMap(); writeLocalCache();
+        }
+        renderAll();
+        showToast('복원했습니다');
+      });
+    } else {
+      showToast('삭제했습니다');
+    }
   } catch(e){ showToast('삭제 실패: '+e.message, 15000); setSaveStatus('error', '삭제 실패: '+e.message); }
 }
 function editCurrentEvent(){
   const e=allEvents().find(ev=>ev.id===currentEventId); if(!e) return;
   closeModal('detailModal'); editingEventId=e.id; selectedSpaceId=e.spaceId||spaces[0]?.id||null;
+  const dupBtn = document.getElementById('duplicateBtn');
+  if (dupBtn) dupBtn.style.display = '';
   document.getElementById('modalTitle').textContent='블록 수정';
   document.getElementById('eventTitle').value=e.title;
   document.getElementById('eventDate').value=e.date;
@@ -2121,6 +2252,81 @@ function editCurrentEvent(){
   setAllDay(!e.time); selectPriority(e.priority||'mid'); renderSpacePicker();
   const stg=document.getElementById('saveTargetGroup'); if (stg) stg.style.display='none';
   document.getElementById('addModal').style.display='flex';
+}
+
+// ─── 검색 ───────────────────────────────────────────────────────────────────
+function eventMatchesQuery(e, q) {
+  const needle = String(q || '').trim().toLowerCase();
+  if (!needle) return false;
+  return [e.title, e.location, e.note].some(v => String(v || '').toLowerCase().includes(needle));
+}
+function openSearch() {
+  document.getElementById('searchModal').style.display = 'flex';
+  const input = document.getElementById('searchInput');
+  input.value = '';
+  renderSearchResults();
+  input.focus();
+}
+function renderSearchResults() {
+  const q = document.getElementById('searchInput').value;
+  const box = document.getElementById('searchResults');
+  if (!q.trim()) { box.innerHTML = '<div class="empty">제목·장소·노트로 일정을 찾습니다.</div>'; return; }
+  const results = allEvents()
+    .filter(e => eventMatchesQuery(e, q))
+    .sort((a, b) => a.date.localeCompare(b.date) || (a.time || '').localeCompare(b.time || ''))
+    .slice(0, 50);
+  if (!results.length) { box.innerHTML = '<div class="empty">검색 결과가 없습니다.</div>'; return; }
+  box.innerHTML = results.map(e => {
+    const s = itemSpace(e), si = sourceInfo(e);
+    const d = new Date(e.date + 'T00:00:00');
+    const when = `${e.date} (${DAYS_KO[d.getDay()]})` + (isMultiDay(e) ? ` · ${periodLabel(e)}` : e.time ? ` · ${e.time}${e.endTime ? '–' + e.endTime : ''}` : ' · 종일');
+    const extra = [s.name, e.location].filter(Boolean).join(' · ');
+    return `<button type="button" class="search-result" onclick="goToSearchResult('${escapeInlineJs(e.id)}')">
+      <div class="sr-title"><span class="chip" style="--c:${s.color}"></span> ${escapeHtml(e.title)}${si.badge}</div>
+      <div class="sr-meta">${escapeHtml(when)}${extra ? ' · ' + escapeHtml(extra) : ''}</div>
+    </button>`;
+  }).join('');
+}
+function goToSearchResult(id) {
+  const e = allEvents().find(ev => ev.id === id);
+  if (!e) return;
+  closeModal('searchModal');
+  currentDate = new Date(e.date + 'T00:00:00');
+  if (currentView === 'month') setView('day');
+  renderAll();
+  if (e.time && !isMultiDay(e)) requestAnimationFrame(() => scrollToMinutes(parseTime(e.time)));
+  showDetail(id);
+}
+
+// ─── 복제 ───────────────────────────────────────────────────────────────────
+// 외부 일정도 로컬 복제본으로 만든다. 원본 캘린더에는 쓰지 않는다.
+async function duplicateEventById(id) {
+  const e = allEvents().find(ev => ev.id === id);
+  if (!e) return;
+  const copy = {
+    id: uid(), title: e.title, date: e.date, endDate: normalizedEndDate(e),
+    time: e.time || null, endTime: e.endTime || null,
+    location: e.location || null, note: e.note || null,
+    priority: e.priority || 'mid', spaceId: e.spaceId || null, completed: false,
+  };
+  const saved = await apiCreate(copy);
+  renderAll();
+  showToast('일정을 복제했습니다');
+  return saved;
+}
+async function duplicateCurrentEvent() {
+  try {
+    const saved = await duplicateEventById(currentEventId);
+    if (saved) showDetail(saved.id);
+  } catch (e) { showToast('복제 실패: ' + e.message, 8000); }
+}
+async function duplicateEditingEvent() {
+  if (!editingEventId) return;
+  try {
+    const saved = await duplicateEventById(editingEventId);
+    closeModal('addModal');
+    if (saved) showDetail(saved.id);
+  } catch (e) { showToast('복제 실패: ' + e.message, 8000); }
 }
 
 function renderAll(){ renderSpaces(); renderPanel(); renderCalendar(); }
@@ -2309,8 +2515,9 @@ function startAlarmChecker(){ requestNotifPermission(); checkUpcomingEvents(); i
 document.addEventListener('keydown', e => {
   if (!authSession) return; // 로그인 게이트에서는 단축키 비활성
   const typing = e.target.matches('input,textarea');
-  if (e.key==='Escape') { ['addModal','detailModal','settingsModal','filterPop'].forEach(id => { const el=document.getElementById(id); if (el) el.style.display = id==='filterPop'?'none':'none'; }); if (typing) e.target.blur(); return; }
+  if (e.key==='Escape') { ['addModal','detailModal','settingsModal','searchModal','filterPop'].forEach(id => { const el=document.getElementById(id); if (el) el.style.display = id==='filterPop'?'none':'none'; }); if (typing) e.target.blur(); return; }
   if (typing) return;
+  if (e.key==='/') { openSearch(); e.preventDefault(); }
   if (e.key==='c' || e.key==='C') { setPanel('inbox'); document.getElementById('captureInput').focus(); e.preventDefault(); }
   if (e.key==='1') setPanel('inbox');
   if (e.key==='2') setPanel('today');
@@ -2344,6 +2551,7 @@ window.addEventListener('resize', () => {
     renderCalendar();
   }, 180);
 });
+setInterval(updateNowLine, 60000);
 loadEvents();
 </script>
 </body>
