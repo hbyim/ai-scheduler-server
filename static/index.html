@@ -712,7 +712,7 @@
         <h4>계정</h4>
         <div class="muted" id="authAccountEmail" style="margin-bottom:8px">로그인 정보를 확인하는 중…</div>
         <button class="ghost" id="authLogoutBtn" onclick="signOut()" style="display:none">로그아웃</button>
-        <div class="muted" style="margin-top:8px">빌드 2026-12-21e</div>
+        <div class="muted" style="margin-top:8px">빌드 2026-12-21f</div>
       </div>
       <div class="set-card">
         <h4>Supabase</h4>
@@ -1199,11 +1199,11 @@ function allEvents() {
   }));
 }
 function masterOf(occurrenceId) {
-  const masterId = String(occurrenceId || '').split('@')[0];
+  const masterId = String(occurrenceId || '').replace(/@\d{4}-\d{2}-\d{2}$/, '');
   return [...events, ...gcalEvents, ...icloudEvents]
     .find(e => e.id === masterId && e.recurrence) || null;
 }
-function isOccurrenceId(id) { return typeof id === 'string' && id.includes('@'); }
+function isOccurrenceId(id) { return typeof id === 'string' && /@\d{4}-\d{2}-\d{2}$/.test(id) && !id.startsWith('gcal_'); }
 function visibleEvents() {
   return allEvents().filter(e => {
     if (!showCompleted && isCompleted(e)) return false;
