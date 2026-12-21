@@ -23,12 +23,29 @@ const EVENT_INPUT_PROPERTIES = {
   note: { type: 'string', description: '메모' },
   priority: { type: 'string', enum: ['high', 'mid', 'low'], description: '우선순위' },
   completed: { type: 'boolean', description: '완료 여부' },
+  recurrence: {
+    type: 'object',
+    description: '반복 규칙. 없거나 null이면 단발 일정. 예: {"freq":"weekly","interval":1,"byWeekday":[1,3]} (byWeekday 0=일요일). until(YYYY-MM-DD) 또는 count(횟수)로 종료를 정할 수 있고, exceptions(날짜 배열)는 그날만 제외한다.',
+    properties: {
+      freq: { type: 'string', enum: ['daily', 'weekly', 'monthly'], description: '반복 주기' },
+      interval: { type: 'integer', description: '간격. 기본 1 (예: 2면 격주)' },
+      byWeekday: { type: 'array', items: { type: 'integer' }, description: 'weekly일 때 요일 배열 0(일)~6(토)' },
+      until: { type: 'string', description: '반복 종료 날짜 YYYY-MM-DD (포함)' },
+      count: { type: 'integer', description: '반복 횟수' },
+      exceptions: { type: 'array', items: { type: 'string' }, description: '제외할 날짜 YYYY-MM-DD 배열' },
+    },
+    required: ['freq'],
+  },
+  reminderMinutes: {
+    type: 'array', items: { type: 'integer' },
+    description: '알림 시점 배열(시작 몇 분 전). 예: [0,10]은 정시와 10분 전, [1440]은 1일 전. 빈 배열이면 알림 없음',
+  },
 };
 
 const TOOLS = [
   {
     name: 'get_briefing',
-    description: '특정 날짜(기본값 오늘, Asia/Seoul)의 일정, 미완료 Inbox 할 일, Notes, 스페이스를 한 번에 조회한다. 아침 브리핑용.',
+    description: '특정 날짜(기본값 오늘, Asia/Seoul)의 일정, 미완료 Inbox 할 일, Notes, 스페이스를 한 번에 조회한다. 반복 일정은 그날 occurrence로 펼쳐져 isOccurrence와 masterId가 붙는다. 아침 브리핑용.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -38,7 +55,7 @@ const TOOLS = [
   },
   {
     name: 'list_events',
-    description: '기간(from~to, YYYY-MM-DD) 또는 검색어(q)로 일정을 조회한다. Google/iCloud 일정도 source 표시와 함께 포함된다.',
+    description: '기간(from~to, YYYY-MM-DD) 또는 검색어(q)로 일정을 조회한다. 반복 일정은 범위 안 occurrence로 펼쳐지고 id가 마스터id@날짜 형태가 된다. Google/iCloud 일정도 source 표시와 함께 포함된다.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -50,7 +67,7 @@ const TOOLS = [
   },
   {
     name: 'create_event',
-    description: '새 일정을 만든다. date는 필수, time이 없으면 종일 일정이 된다.',
+    description: '새 일정을 만든다. date는 필수, time이 없으면 종일 일정이 된다. recurrence를 주면 반복 일정, reminderMinutes를 주면 일정별 알림이 설정된다.',
     inputSchema: {
       type: 'object',
       properties: EVENT_INPUT_PROPERTIES,
@@ -59,7 +76,7 @@ const TOOLS = [
   },
   {
     name: 'update_event',
-    description: '기존 일정을 부분 수정한다. id와 바꿀 항목만 넘기면 된다. 완료 체크는 completed: true. Google/iCloud 일정은 수정할 수 없다.',
+    description: '기존 일정을 부분 수정한다. id와 바꿀 항목만 넘기면 된다. 완료 체크는 completed: true. 반복 일정은 masterId로 전체를 수정하고, 특정 날짜만 제외하려면 recurrence.exceptions에 그 날짜를 추가한다. occurrence id(마스터id@날짜)로는 수정할 수 없다. Google/iCloud 일정은 수정할 수 없다.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -71,7 +88,7 @@ const TOOLS = [
   },
   {
     name: 'delete_event',
-    description: '일정을 삭제한다. 되돌릴 수 없으므로, 삭제 전에 사용자에게 어떤 일정을 지울지 확인을 받아야 한다. Google/iCloud 일정은 삭제할 수 없다.',
+    description: '일정을 삭제한다. 반복 일정은 masterId로 전체가 삭제되므로, 특정 날짜만 지우려면 update_event로 recurrence.exceptions에 날짜를 추가한다. 되돌릴 수 없으므로 삭제 전에 사용자에게 확인을 받아야 한다. Google/iCloud 일정은 삭제할 수 없다.',
     inputSchema: {
       type: 'object',
       properties: {

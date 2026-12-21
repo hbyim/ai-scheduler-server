@@ -410,3 +410,82 @@ test('MCP 토큰이 없으면 401을 반환한다', async (t) => {
   const result = await mcp.handler(mcpEvent({ jsonrpc: '2.0', id: 1, method: 'tools/list' }));
   assert.equal(result.statusCode, 401);
 });
+
+test('briefing이 반복 마스터를 그날 occurrence로 펼친다', async (t) => {
+  setup(t);
+  installFetchMock([
+    tokenRoute(),
+    spacesRoute,
+    {
+      method: 'GET',
+      match: '/rest/v1/app_events',
+      response: [{
+        id: EVENT_ID, space_id: SPACE_ID, title: '주간 회의', location: null, note: null,
+        // 2026-12-21(월) 10:00 KST 시작, 매주 월요일 반복
+        starts_at: '2026-12-21T01:00:00.000Z', ends_at: '2026-12-21T02:00:00.000Z',
+        all_day: false, priority: 'mid', completed: false, source: 'local', source_id: null,
+        recurrence: { freq: 'weekly', interval: 1, byWeekday: [1], until: null, count: null, exceptions: [] },
+        reminder_minutes: [10],
+      }],
+    },
+    { method: 'GET', match: '/rest/v1/tasks', response: [] },
+    { method: 'GET', match: '/rest/v1/notes', response: [] },
+  ]);
+  const result = await ai.handler(aiEvent('/api/ai/briefing', 'GET', {
+    token: RAW_TOKEN, qs: { date: '2026-12-28' },
+  }));
+  assert.equal(result.statusCode, 200);
+  const body = JSON.parse(result.body);
+  assert.equal(body.events.length, 1);
+  assert.equal(body.events[0].id, `${EVENT_ID}@2026-12-28`);
+  assert.equal(body.events[0].masterId, EVENT_ID);
+  assert.equal(body.events[0].isOccurrence, true);
+  assert.equal(body.events[0].date, '2026-12-28');
+  assert.equal(body.events[0].time, '10:00');
+  assert.deepEqual(body.events[0].reminderMinutes, [10]);
+});
+
+test('일정 생성에 recurrence와 reminderMinutes를 저장한다', async (t) => {
+  setup(t);
+  const calls = installFetchMock([
+    tokenRoute(),
+    spacesRoute,
+    {
+      method: 'POST',
+      match: '/rest/v1/app_events',
+      response: (url, options) => {
+        const row = JSON.parse(options.body);
+        return jsonResponse([{
+          id: EVENT_ID, ...row, source_id: null,
+        }], 201);
+      },
+    },
+  ]);
+  const result = await ai.handler(aiEvent('/api/ai/events', 'POST', {
+    token: RAW_TOKEN,
+    body: {
+      title: '운동', date: '2026-12-21', time: '07:00',
+      recurrence: { freq: 'weekly', byWeekday: [1, 3, 5] },
+      reminderMinutes: [30, 0],
+    },
+  }));
+  assert.equal(result.statusCode, 201);
+  const post = calls.find((c) => c.url.includes('/rest/v1/app_events') && c.options.method === 'POST');
+  const row = JSON.parse(post.options.body);
+  assert.deepEqual(row.recurrence, {
+    freq: 'weekly', interval: 1, byWeekday: [1, 3, 5], until: null, count: null, exceptions: [],
+  });
+  assert.deepEqual(row.reminder_minutes, [0, 30]);
+  const body = JSON.parse(result.body);
+  assert.deepEqual(body.reminderMinutes, [0, 30]);
+});
+
+test('occurrence id로 수정하면 400으로 안내한다', async (t) => {
+  setup(t);
+  installFetchMock([tokenRoute()]);
+  const result = await ai.handler(aiEvent(`/api/ai/events/${EVENT_ID}@2026-12-28`, 'PATCH', {
+    token: RAW_TOKEN, body: { completed: true },
+  }));
+  assert.equal(result.statusCode, 400);
+  assert.match(JSON.parse(result.body).error, /masterId/);
+});

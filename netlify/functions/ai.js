@@ -17,6 +17,9 @@
 //   PATCH  /api/ai/tasks/:id                  할 일 수정/완료
 //
 // 외부 캘린더(gcal/icloud source) 행은 조회에만 포함하고 수정·삭제는 막는다.
+// 반복 일정(recurrence)은 조회 범위 안의 occurrence로 펼쳐서 반환한다.
+// occurrence id는 "마스터id@YYYY-MM-DD"이며 수정·삭제는 마스터 id로만 한다.
+// reminderMinutes는 시작 몇 분 전 알림인지의 배열이다.
 // 시간 표시는 프론트엔드와 같은 규칙(Asia/Seoul date/time/endTime/endDate)이다.
 
 const { createHash, randomUUID } = require('node:crypto');
@@ -139,8 +142,119 @@ function isValidTime(v) {
   return /^([01]\d|2[0-3]):[0-5]\d$/.test(v || '');
 }
 
-const EVENT_COLUMNS = 'id,space_id,title,location,note,starts_at,ends_at,all_day,priority,completed,source,source_id';
+const EVENT_COLUMNS = 'id,space_id,title,location,note,starts_at,ends_at,all_day,priority,completed,source,source_id,recurrence,reminder_minutes';
 const TASK_COLUMNS = 'id,space_id,title,note,status,priority,deadline,completed_at,created_at';
+
+// ─── 반복 일정 펼침 (프론트엔드와 같은 규칙) ─────────────────────────────────
+function recParseDate(ds) { const [y, m, d] = ds.split('-').map(Number); return { y, m, d }; }
+function recFmtDate(y, m, d) { return `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`; }
+function recAddDays(ds, n) {
+  const { y, m, d } = recParseDate(ds);
+  const dt = new Date(Date.UTC(y, m - 1, d + n));
+  return recFmtDate(dt.getUTCFullYear(), dt.getUTCMonth() + 1, dt.getUTCDate());
+}
+function recWeekday(ds) {
+  const { y, m, d } = recParseDate(ds);
+  return new Date(Date.UTC(y, m - 1, d)).getUTCDay();
+}
+function expandRecurrenceDates(masterDate, recurrence, rangeStart, rangeEnd) {
+  if (!masterDate || !recurrence || !['daily', 'weekly', 'monthly'].includes(recurrence.freq)) return [];
+  const interval = Math.max(1, Math.floor(recurrence.interval) || 1);
+  const until = recurrence.until || null;
+  const count = recurrence.count ? Math.max(1, Math.floor(recurrence.count)) : null;
+  const exceptions = new Set(recurrence.exceptions || []);
+  const out = [];
+  let generated = 0;
+  const emit = (ds) => {
+    if (until && ds > until) return false;
+    if (count && generated >= count) return false;
+    generated += 1;
+    if (ds >= rangeStart && ds <= rangeEnd && !exceptions.has(ds)) out.push(ds);
+    return true;
+  };
+  const hardStop = until && until < rangeEnd ? until : rangeEnd;
+  if (recurrence.freq === 'daily') {
+    for (let ds = masterDate, guard = 0; ds <= hardStop && guard < 10000; ds = recAddDays(ds, interval), guard++) {
+      if (!emit(ds)) break;
+    }
+  } else if (recurrence.freq === 'weekly') {
+    const days = [...new Set((recurrence.byWeekday?.length ? recurrence.byWeekday : [recWeekday(masterDate)])
+      .map(Number).filter(d => d >= 0 && d <= 6))].sort((a, b) => a - b);
+    if (!days.length) return [];
+    let weekStart = recAddDays(masterDate, -recWeekday(masterDate));
+    for (let guard = 0; weekStart <= hardStop && guard < 2000; weekStart = recAddDays(weekStart, 7 * interval), guard++) {
+      let stop = false;
+      for (const dow of days) {
+        const ds = recAddDays(weekStart, dow);
+        if (ds < masterDate) continue;
+        if (ds > hardStop && (!count || generated >= count)) { stop = true; break; }
+        if (ds > hardStop) continue;
+        if (!emit(ds)) { stop = true; break; }
+      }
+      if (stop || (count && generated >= count)) break;
+    }
+  } else {
+    const { y, m, d: anchorDay } = recParseDate(masterDate);
+    for (let i = 0, guard = 0; guard < 2000; i += interval, guard++) {
+      const totalMonths = (m - 1) + i;
+      const yy = y + Math.floor(totalMonths / 12), mm = (totalMonths % 12) + 1;
+      const lastDay = new Date(Date.UTC(yy, mm, 0)).getUTCDate();
+      const ds = recFmtDate(yy, mm, Math.min(anchorDay, lastDay));
+      if (ds > hardStop) break;
+      if (!emit(ds)) break;
+    }
+  }
+  return out;
+}
+
+function validateRecurrence(input, startDate) {
+  if (input === undefined || input === null) return null;
+  if (typeof input !== 'object' || Array.isArray(input)) {
+    throw new HttpError(400, 'recurrence는 객체여야 합니다. 예: {"freq":"weekly","interval":1,"byWeekday":[1,3]}');
+  }
+  if (!['daily', 'weekly', 'monthly'].includes(input.freq)) {
+    throw new HttpError(400, 'recurrence.freq는 daily, weekly, monthly 중 하나여야 합니다.');
+  }
+  const interval = input.interval === undefined ? 1 : Math.floor(Number(input.interval));
+  if (!interval || interval < 1 || interval > 99) throw new HttpError(400, 'recurrence.interval은 1~99 사이여야 합니다.');
+  let byWeekday = null;
+  if (input.freq === 'weekly') {
+    const raw = Array.isArray(input.byWeekday) && input.byWeekday.length
+      ? input.byWeekday : [recWeekday(startDate)];
+    byWeekday = [...new Set(raw.map(Number))].sort((a, b) => a - b);
+    if (byWeekday.some(d => !Number.isInteger(d) || d < 0 || d > 6)) {
+      throw new HttpError(400, 'recurrence.byWeekday는 0(일)~6(토) 배열이어야 합니다.');
+    }
+  }
+  let until = null;
+  if (input.until !== undefined && input.until !== null) {
+    if (!isValidDate(input.until)) throw new HttpError(400, 'recurrence.until은 YYYY-MM-DD 형식이어야 합니다.');
+    if (input.until < startDate) throw new HttpError(400, 'recurrence.until이 date보다 빠릅니다.');
+    until = input.until;
+  }
+  let count = null;
+  if (input.count !== undefined && input.count !== null) {
+    count = Math.floor(Number(input.count));
+    if (!count || count < 1 || count > 999) throw new HttpError(400, 'recurrence.count는 1~999 사이여야 합니다.');
+  }
+  let exceptions = [];
+  if (input.exceptions !== undefined) {
+    if (!Array.isArray(input.exceptions) || input.exceptions.some(d => !isValidDate(d))) {
+      throw new HttpError(400, 'recurrence.exceptions는 YYYY-MM-DD 배열이어야 합니다.');
+    }
+    exceptions = [...new Set(input.exceptions)].sort();
+  }
+  return { freq: input.freq, interval, byWeekday, until, count, exceptions };
+}
+function validateReminderMinutes(input) {
+  if (input === undefined || input === null) return [];
+  if (!Array.isArray(input)) throw new HttpError(400, 'reminderMinutes는 분 단위 숫자 배열이어야 합니다. 예: [0,10]');
+  const values = [...new Set(input.map(v => Math.floor(Number(v))))].sort((a, b) => a - b);
+  if (values.length > 10 || values.some(v => !Number.isInteger(v) || v < 0 || v > 10080)) {
+    throw new HttpError(400, 'reminderMinutes 값은 0~10080(1주일) 사이여야 합니다.');
+  }
+  return values;
+}
 
 function eventToApi(row, spaceNames = {}) {
   const start = seoulParts(row.starts_at);
@@ -168,7 +282,32 @@ function eventToApi(row, spaceNames = {}) {
     source: row.source || 'local',
     spaceId: row.space_id || null,
     spaceName: row.space_id ? (spaceNames[row.space_id] || null) : null,
+    recurrence: row.recurrence || null,
+    reminderMinutes: Array.isArray(row.reminder_minutes) ? row.reminder_minutes : [],
   };
+}
+
+// 행 하나를 API 일정 목록으로 바꾼다. 반복 마스터는 범위 안 occurrence로 펼친다.
+function expandRowToApi(row, spaceNames, rangeStart, rangeEnd) {
+  const base = eventToApi(row, spaceNames);
+  if (!row.recurrence || (row.source && row.source !== 'local')) return [base];
+  const spanDays = base.endDate
+    ? Math.round((Date.parse(base.endDate) - Date.parse(base.date)) / 86400000) : 0;
+  const dates = expandRecurrenceDates(base.date, row.recurrence, shiftDate(rangeStart, -spanDays), rangeEnd);
+  return dates.map(ds => ({
+    ...base,
+    id: `${row.id}@${ds}`,
+    masterId: row.id,
+    occurrenceDate: ds,
+    isOccurrence: true,
+    date: ds,
+    endDate: spanDays ? shiftDate(ds, spanDays) : null,
+    completed: false,
+  }));
+}
+function overlapsRange(ev, rangeStart, rangeEnd) {
+  const last = ev.endDate && ev.endDate > ev.date ? ev.endDate : ev.date;
+  return ev.date <= rangeEnd && last >= rangeStart;
 }
 
 function taskToApi(row, spaceNames = {}) {
@@ -245,6 +384,8 @@ function eventInputToRow(userId, input, spaceId) {
     priority: ['high', 'mid', 'low'].includes(input.priority) ? input.priority : 'mid',
     completed: !!input.completed,
     source: 'local',
+    recurrence: validateRecurrence(input.recurrence, input.date),
+    reminder_minutes: validateReminderMinutes(input.reminderMinutes),
   };
 }
 
@@ -257,26 +398,34 @@ function dayRangeUtc(date) {
 async function listEvents(userId, { from, to, q } = {}) {
   const spaces = await loadSpaces(userId);
   const spaceNames = Object.fromEntries(spaces.map((sp) => [sp.id, sp.name]));
+  if (from && !isValidDate(from)) throw new HttpError(400, 'from은 YYYY-MM-DD 형식이어야 합니다.');
+  if (to && !isValidDate(to)) throw new HttpError(400, 'to는 YYYY-MM-DD 형식이어야 합니다.');
+  if (from && to && to < from) throw new HttpError(400, 'to가 from보다 빠릅니다.');
+  // 반복 마스터는 범위보다 먼저 시작할 수 있어 날짜 필터 없이 가져와 JS에서 펼친다.
   const params = [
     `user_id=eq.${encodeURIComponent(userId)}`,
     `select=${EVENT_COLUMNS}`,
     'order=starts_at.asc',
-    'limit=500',
+    'limit=1000',
   ];
-  if (from) {
-    if (!isValidDate(from)) throw new HttpError(400, 'from은 YYYY-MM-DD 형식이어야 합니다.');
-    params.push(`ends_at=gt.${encodeURIComponent(dayRangeUtc(from).start)}`);
-  }
-  if (to) {
-    if (!isValidDate(to)) throw new HttpError(400, 'to는 YYYY-MM-DD 형식이어야 합니다.');
-    params.push(`starts_at=lt.${encodeURIComponent(dayRangeUtc(to).end)}`);
-  }
   if (q) {
     const term = String(q).replace(/[%_,()"]/g, ' ').trim();
     if (term) params.push(`or=${encodeURIComponent(`(title.ilike.*${term}*,note.ilike.*${term}*,location.ilike.*${term}*)`)}`);
   }
   const rows = await sb(`app_events?${params.join('&')}`);
-  return (rows || []).map((row) => eventToApi(row, spaceNames));
+  // 범위를 지정하지 않으면 오늘 기준 -30일~+180일로 펼친다.
+  const rangeStart = from || shiftDate(todaySeoul(), -30);
+  const rangeEnd = to || shiftDate(rangeStart, from ? 366 : 210);
+  const events = [];
+  (rows || []).forEach((row) => {
+    expandRowToApi(row, spaceNames, rangeStart, rangeEnd).forEach((ev) => {
+      // 범위 지정 시에는 범위와 겹치는 것만, 미지정 시에는 단발 일정 전체 + 펼친 occurrence를 준다.
+      if ((from || to) && !overlapsRange(ev, rangeStart, rangeEnd)) return;
+      events.push(ev);
+    });
+  });
+  events.sort((a, b) => a.date.localeCompare(b.date) || (a.time || '').localeCompare(b.time || ''));
+  return events.slice(0, 1000);
 }
 
 async function getBriefing(userId, date) {
@@ -285,9 +434,12 @@ async function getBriefing(userId, date) {
   const spaces = await loadSpaces(userId);
   const spaceNames = Object.fromEntries(spaces.map((sp) => [sp.id, sp.name]));
   const { start, end } = dayRangeUtc(target);
-  const [eventRows, taskRows, noteRows] = await Promise.all([
+  const [eventRows, recurringRows, taskRows, noteRows] = await Promise.all([
     sb(`app_events?user_id=eq.${encodeURIComponent(userId)}&select=${EVENT_COLUMNS}`
       + `&starts_at=lt.${encodeURIComponent(end)}&ends_at=gt.${encodeURIComponent(start)}&order=starts_at.asc`),
+    // 반복 마스터는 시작일이 범위 밖이어도 그날 occurrence가 있을 수 있다.
+    sb(`app_events?user_id=eq.${encodeURIComponent(userId)}&select=${EVENT_COLUMNS}`
+      + '&recurrence=not.is.null&source=eq.local&order=starts_at.asc'),
     sb(`tasks?user_id=eq.${encodeURIComponent(userId)}&select=${TASK_COLUMNS}`
       + '&status=eq.inbox&order=created_at.desc&limit=100'),
     sb(`notes?user_id=eq.${encodeURIComponent(userId)}&select=id,space_id,title,body,created_at`
@@ -296,7 +448,10 @@ async function getBriefing(userId, date) {
   return {
     date: target,
     timezone: TIMEZONE,
-    events: (eventRows || []).map((row) => eventToApi(row, spaceNames)),
+    events: [...new Map([...(eventRows || []), ...(recurringRows || [])].map((r) => [r.id, r])).values()]
+      .flatMap((row) => expandRowToApi(row, spaceNames, target, target))
+      .filter((ev) => overlapsRange(ev, target, target))
+      .sort((a, b) => (a.time || '').localeCompare(b.time || '')),
     inboxTasks: (taskRows || []).map((row) => taskToApi(row, spaceNames)),
     notes: (noteRows || []).map((row) => ({
       id: row.id,
@@ -320,6 +475,9 @@ async function createEvent(userId, input = {}) {
 }
 
 async function fetchOwnEvent(userId, id) {
+  if (String(id).includes('@')) {
+    throw new HttpError(400, '반복 일정의 occurrence id로는 수정·삭제할 수 없습니다. masterId로 반복 일정 전체를 수정하거나, recurrence.exceptions에 날짜를 추가해 그날만 제외하세요.');
+  }
   const rows = await sb(
     `app_events?id=eq.${encodeURIComponent(id)}&user_id=eq.${encodeURIComponent(userId)}&select=${EVENT_COLUMNS}`,
   );
@@ -521,5 +679,6 @@ exports._ai = {
   listTasks,
   createTask,
   updateTask,
+  expandRecurrenceDates,
   HttpError,
 };
