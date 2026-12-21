@@ -250,3 +250,79 @@ test('만료된 access_token은 refresh 후 oauth_tokens에 다시 저장한다'
   assert.ok(Date.parse(upsertBody.expires_at) > Date.now());
   assert.equal(calls[5].options.headers.Authorization, 'Bearer access-refreshed');
 });
+
+test('GET /calendars가 캘린더 목록을 반환한다', async t => {
+  setup(t, { APP_PROXY_TOKEN: TOKEN, ...SERVICE_ENV });
+  const calls = installFetchMock([
+    adminUsersResponse(),
+    jsonResponse([{ access_token: 'access-1', refresh_token: 'refresh-1', expires_at: new Date(Date.now() + 3600000).toISOString() }]),
+    jsonResponse({ items: [
+      { id: 'work@example.com', summary: '업무', backgroundColor: '#d50000', accessRole: 'owner', selected: true },
+      { id: 'me@example.com', summary: '내 캘린더', primary: true, backgroundColor: '#039be5', accessRole: 'owner', selected: true },
+      { id: 'holiday@group.v.calendar.google.com', summary: '대한민국의 휴일', backgroundColor: '#0b8043', accessRole: 'reader' },
+    ] }),
+  ]);
+  const result = await handler(netlifyEvent('/.netlify/functions/gcal/calendars', 'GET', { token: TOKEN }));
+  assert.equal(result.statusCode, 200);
+  const calendars = JSON.parse(result.body);
+  assert.equal(calendars[0].primary, true); // 기본 캘린더가 먼저
+  assert.equal(calendars.length, 3);
+  assert.equal(calendars.find(c => c.summary.includes('휴일')).accessRole, 'reader');
+  assert.match(calls[2].url, /\/users\/me\/calendarList/);
+});
+
+test('GET /events?calendarIds로 여러 캘린더를 합치고 색상·이름을 붙인다', async t => {
+  setup(t, { APP_PROXY_TOKEN: TOKEN, ...SERVICE_ENV });
+  const ev = (id, title, dateTime) => ({
+    id, summary: title,
+    start: { dateTime }, end: { dateTime },
+  });
+  const calls = installFetchMock([
+    adminUsersResponse(),
+    jsonResponse([{ access_token: 'access-1', refresh_token: 'refresh-1', expires_at: new Date(Date.now() + 3600000).toISOString() }]),
+    jsonResponse({ items: [
+      { id: 'me@example.com', summary: '내 캘린더', primary: true, backgroundColor: '#039be5', accessRole: 'owner' },
+      { id: 'work@example.com', summary: '업무', backgroundColor: '#d50000', accessRole: 'writer' },
+    ] }),
+    jsonResponse({ items: [ev('a1', '기본 일정', '2026-12-22T10:00:00+09:00')] }),
+    jsonResponse({ items: [ev('b1', '업무 일정', '2026-12-22T09:00:00+09:00')] }),
+  ]);
+  const event = netlifyEvent('/.netlify/functions/gcal/events', 'GET', { token: TOKEN });
+  event.queryStringParameters = { calendarIds: 'primary,work@example.com' };
+  const result = await handler(event);
+  assert.equal(result.statusCode, 200);
+  const events = JSON.parse(result.body);
+  assert.equal(events.length, 2);
+  assert.equal(events[0].title, '업무 일정'); // 시간순 정렬
+  assert.equal(events[0].calendarId, 'work@example.com');
+  assert.equal(events[0].calendarName, '업무');
+  assert.equal(events[0].calendarColor, '#d50000');
+  assert.equal(events[0].id, 'gcal_work@example.com::b1');
+  assert.equal(events[1].id, 'gcal_a1'); // 기본 캘린더는 기존 ID 유지
+  assert.match(calls[4].url, /calendars\/work%40example\.com\/events/);
+});
+
+test('POST /events가 지정한 캘린더에 저장한다', async t => {
+  setup(t, { APP_PROXY_TOKEN: TOKEN, ...SERVICE_ENV });
+  const calls = installFetchMock([
+    adminUsersResponse(),
+    jsonResponse([{ access_token: 'access-1', refresh_token: 'refresh-1', expires_at: new Date(Date.now() + 3600000).toISOString() }]),
+    jsonResponse({
+      id: 'new1', summary: '회의',
+      start: { dateTime: '2026-12-22T10:00:00+09:00' },
+      end: { dateTime: '2026-12-22T11:00:00+09:00' },
+    }, 201),
+  ]);
+  const result = await handler(netlifyEvent('/.netlify/functions/gcal/events', 'POST', {
+    token: TOKEN,
+    body: {
+      title: '회의', date: '2026-12-22', time: '10:00', endTime: '11:00',
+      calendarId: 'work@example.com', calendarName: '업무', calendarColor: '#d50000',
+    },
+  }));
+  assert.equal(result.statusCode, 201);
+  const saved = JSON.parse(result.body);
+  assert.equal(saved.calendarId, 'work@example.com');
+  assert.equal(saved.id, 'gcal_work@example.com::new1');
+  assert.match(calls[2].url, /calendars\/work%40example\.com\/events$/);
+});

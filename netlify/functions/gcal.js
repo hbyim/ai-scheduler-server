@@ -161,7 +161,15 @@ function seoulParts(iso) {
   return { date: `${get('year')}-${get('month')}-${get('day')}`, time: `${hour}:${get('minute')}` };
 }
 
-function gcalToApp(ev) {
+// 캘린더별 일정 ID 충돌 방지: 기본(primary) 캘린더는 기존 ID 형식을 유지하고,
+// 그 외 캘린더는 캘린더 ID를 접두에 붙인다. calendarId는 수정/삭제 라우팅에 쓴다.
+function gcalAppId(calendarId, eventId) {
+  return !calendarId || calendarId === 'primary'
+    ? `gcal_${eventId}`
+    : `gcal_${calendarId}::${eventId}`;
+}
+function gcalToApp(ev, calendar = null) {
+  const calendarId = calendar?.id || 'primary';
   const start = ev.start || {};
   const end = ev.end || {};
   let date = '';
@@ -185,8 +193,11 @@ function gcalToApp(ev) {
   }
   if (!endDate || endDate <= date) endDate = null;
   return {
-    id: `gcal_${ev.id}`,
+    id: gcalAppId(calendarId, ev.id),
     gcalId: ev.id,
+    calendarId,
+    calendarName: calendar?.summary || null,
+    calendarColor: calendar?.backgroundColor || null,
     title: ev.summary || '(제목 없음)',
     date,
     time,
@@ -203,7 +214,7 @@ function gcalToApp(ev) {
     recurrence: ev.recurringEventId ? null : parseRecurrenceLines(ev.recurrence),
     ...(ev.recurringEventId ? {
       isOccurrence: true,
-      masterId: `gcal_${ev.recurringEventId}`,
+      masterId: gcalAppId(calendarId, ev.recurringEventId),
       gcalMasterId: ev.recurringEventId,
       occurrenceDate: date,
     } : {}),
@@ -475,39 +486,85 @@ exports.handler = async function handler(event) {
     const accessToken = await getAccessToken(oauth);
     if (!accessToken) return jsonResponse(401, { error: 'Not authenticated' }, origin);
 
+    if (route === '/calendars' && method === 'GET') {
+      // scope auth/calendar(전체 권한)면 calendarList 조회가 가능하다.
+      const result = await gcalRequest('GET', '/users/me/calendarList?maxResults=250', accessToken);
+      if (!result.ok) { console.error('Google Calendar API error', result.status, result.json); return jsonResponse(result.status, { error: 'Google 캘린더 목록 조회에 실패했습니다.' }, origin); }
+      const calendars = (result.json.items || [])
+        .filter(c => c.id && !c.deleted)
+        .map(c => ({
+          id: c.id,
+          summary: c.summaryOverride || c.summary || c.id,
+          primary: Boolean(c.primary),
+          backgroundColor: c.backgroundColor || null,
+          accessRole: c.accessRole || 'reader',
+          selected: Boolean(c.selected),
+        }))
+        .sort((a, b) => (b.primary - a.primary) || a.summary.localeCompare(b.summary));
+      return jsonResponse(200, calendars, origin);
+    }
+
     if (route === '/events' && method === 'GET') {
       const now = new Date();
       const timeMin = new Date(now.getTime() - 30 * 86400000).toISOString();
       const timeMax = new Date(now.getTime() + 90 * 86400000).toISOString();
-      const path = `/calendars/primary/events?timeMin=${encodeURIComponent(timeMin)}&timeMax=${encodeURIComponent(timeMax)}&singleEvents=true&orderBy=startTime&maxResults=250`;
-      const result = await gcalRequest('GET', path, accessToken);
-      if (!result.ok) { console.error('Google Calendar API error', result.status, result.json); return jsonResponse(result.status, { error: 'Google 캘린더 요청에 실패했습니다.' }, origin); }
-      return jsonResponse(200, (result.json.items || []).map(gcalToApp), origin);
+      // calendarIds=a,b 로 여러 캘린더를 합쳐 조회한다. 없으면 기본 캘린더만.
+      // 색상/이름 표기를 위해 목록을 한 번 조회해 메타를 붙인다(실패해도 일정은 반환).
+      const requested = String(qs.calendarIds || 'primary').split(',').map(s => s.trim()).filter(Boolean);
+      const calendarIds = [...new Set(requested)].slice(0, 20);
+      let calendarMeta = {};
+      if (calendarIds.some(id => id !== 'primary')) {
+        const list = await gcalRequest('GET', '/users/me/calendarList?maxResults=250', accessToken);
+        if (list.ok) {
+          calendarMeta = Object.fromEntries((list.json.items || []).map(c => [c.id, {
+            id: c.id, summary: c.summaryOverride || c.summary || c.id,
+            backgroundColor: c.backgroundColor || null,
+          }]));
+        }
+      }
+      const merged = [];
+      for (const calendarId of calendarIds) {
+        const path = `/calendars/${encodeURIComponent(calendarId)}/events?timeMin=${encodeURIComponent(timeMin)}&timeMax=${encodeURIComponent(timeMax)}&singleEvents=true&orderBy=startTime&maxResults=250`;
+        const result = await gcalRequest('GET', path, accessToken);
+        if (!result.ok) {
+          // 한 캘린더가 실패해도 나머지는 보여준다. 전부 실패하면 첫 오류를 반환한다.
+          console.error('Google Calendar API error', calendarId, result.status, result.json);
+          if (calendarIds.length === 1) return jsonResponse(result.status, { error: 'Google 캘린더 요청에 실패했습니다.' }, origin);
+          continue;
+        }
+        const meta = calendarMeta[calendarId] || { id: calendarId };
+        merged.push(...(result.json.items || []).map(ev => gcalToApp(ev, meta)));
+      }
+      merged.sort((a, b) => `${a.date} ${a.time || ''}`.localeCompare(`${b.date} ${b.time || ''}`));
+      return jsonResponse(200, merged, origin);
     }
 
     const data = event.body ? JSON.parse(event.body) : {};
+    // 저장/수정/삭제 대상 캘린더. 본문 calendarId 또는 ?calendarId= 로 받는다.
+    const targetCalendarId = String(data.calendarId || qs.calendarId || 'primary');
+    const targetMeta = { id: targetCalendarId, summary: data.calendarName || null, backgroundColor: data.calendarColor || null };
     if (route === '/events' && method === 'POST') {
-      const result = await gcalRequest('POST', '/calendars/primary/events', accessToken, appToGcal(data));
+      const result = await gcalRequest('POST', `/calendars/${encodeURIComponent(targetCalendarId)}/events`, accessToken, appToGcal(data));
       if (!result.ok) { console.error('Google Calendar API error', result.status, result.json); return jsonResponse(result.status, { error: 'Google 캘린더 요청에 실패했습니다.' }, origin); }
-      return jsonResponse(201, gcalToApp(result.json), origin);
+      return jsonResponse(201, gcalToApp(result.json, targetMeta), origin);
     }
 
     const match = /^\/events\/(.+)$/.exec(route);
     if (match && method === 'GET') {
       const gid = decodeURIComponent(match[1]);
-      const result = await gcalRequest('GET', `/calendars/primary/events/${gid}`, accessToken);
+      const result = await gcalRequest('GET', `/calendars/${encodeURIComponent(targetCalendarId)}/events/${encodeURIComponent(gid)}`, accessToken);
       if (!result.ok) { console.error('Google Calendar API error', result.status, result.json); return jsonResponse(result.status, { error: 'Google 캘린더 요청에 실패했습니다.' }, origin); }
-      return jsonResponse(200, gcalToApp(result.json), origin);
+      return jsonResponse(200, gcalToApp(result.json, targetMeta), origin);
     }
     if (match && method === 'PUT') {
       const gid = decodeURIComponent(match[1]);
-      const result = await gcalRequest('PUT', `/calendars/primary/events/${gid}`, accessToken, appToGcal(data));
+      const result = await gcalRequest('PUT', `/calendars/${encodeURIComponent(targetCalendarId)}/events/${encodeURIComponent(gid)}`, accessToken, appToGcal(data));
       if (!result.ok) { console.error('Google Calendar API error', result.status, result.json); return jsonResponse(result.status, { error: 'Google 캘린더 요청에 실패했습니다.' }, origin); }
-      return jsonResponse(200, gcalToApp(result.json), origin);
+      return jsonResponse(200, gcalToApp(result.json, targetMeta), origin);
     }
     if (match && method === 'DELETE') {
       const gid = decodeURIComponent(match[1]);
-      const result = await gcalRequest('DELETE', `/calendars/primary/events/${gid}`, accessToken);
+      const result = await gcalRequest('DELETE', `/calendars/${encodeURIComponent(targetCalendarId)}/events/${encodeURIComponent(gid)}`, accessToken);
       if (!result.ok && result.status !== 204) { console.error('Google Calendar API error', result.status, result.json); return jsonResponse(result.status, { error: 'Google 캘린더 요청에 실패했습니다.' }, origin); }
       return jsonResponse(200, { ok: true }, origin);
     }

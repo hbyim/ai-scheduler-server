@@ -196,6 +196,19 @@
   .head-cell { text-align: center; padding: 10px 4px 8px; border-right: 1px solid var(--border); }
   .head-cell .dow { font-size: 11px; color: var(--muted); font-weight: 600; }
   .head-cell .num { font-size: 18px; font-weight: 500; margin-top: 2px; }
+  .head-cell.is-holiday .dow, .head-cell.is-holiday .num { color: #c0392b; }
+  .head-cell.is-today.is-holiday .num { color: #fff; }
+  .head-sub { font-size: 10px; color: var(--muted); margin-top: 2px; line-height: 1.3; }
+  .head-sub .hol { color: #c0392b; font-weight: 700; display: block; }
+  .mday.is-holiday .dnum { color: #c0392b; }
+  .mday.is-today.is-holiday .dnum { color: #fff; }
+  .dnum-row { display: flex; align-items: center; gap: 4px; margin-bottom: 4px; min-width: 0; }
+  .dnum-row .dnum { margin-bottom: 0; flex-shrink: 0; }
+  .lunar { font-size: 10px; color: var(--muted); white-space: nowrap; }
+  .hol-name { font-size: 10px; color: #c0392b; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .gcal-cal-row { display: flex; align-items: center; gap: 8px; padding: 6px 0; font-size: 13px; cursor: pointer; }
+  .gcal-cal-row .chip { width: 12px; height: 12px; border-radius: 3px; flex-shrink: 0; }
+  .gcal-cal-row .role { margin-left: auto; }
   .head-cell.is-today .num {
     width: 30px; height: 30px; margin: 2px auto 0; border-radius: 50%;
     background: var(--today); color: #fff; display: flex; align-items: center; justify-content: center; font-size: 14px; font-weight: 700;
@@ -600,6 +613,7 @@
           <button class="prio" id="saveIcloud" onclick="setSaveTarget('icloud')">iCloud</button>
         </div>
         <input type="hidden" id="saveTarget" value="local">
+        <select class="fi" id="gcalTargetCalendar" style="display:none;margin-top:6px" title="저장할 Google 캘린더"></select>
       </div>
     </div>
     <div class="modal-f" style="justify-content:space-between">
@@ -653,6 +667,8 @@
         <button class="ghost" style="margin-bottom:12px" onclick="saveGoogleOAuth()">연동 정보 저장</button>
         <div id="gcalConnected" style="display:none">
           <div class="muted" style="margin-bottom:8px">연결됨 · <span id="gcalEventCount">0</span>개</div>
+          <div class="muted" style="margin-bottom:4px">표시할 캘린더</div>
+          <div id="gcalCalendarList" style="margin-bottom:8px"></div>
           <button class="ghost" onclick="refreshGCal()">새로고침</button>
           <button class="ghost" onclick="logoutGCal()">로그아웃</button>
         </div>
@@ -696,7 +712,7 @@
         <h4>계정</h4>
         <div class="muted" id="authAccountEmail" style="margin-bottom:8px">로그인 정보를 확인하는 중…</div>
         <button class="ghost" id="authLogoutBtn" onclick="signOut()" style="display:none">로그아웃</button>
-        <div class="muted" style="margin-top:8px">빌드 2026-12-21c</div>
+        <div class="muted" style="margin-top:8px">빌드 2026-12-21d</div>
       </div>
       <div class="set-card">
         <h4>Supabase</h4>
@@ -755,6 +771,24 @@ const DEFAULT_SPACES = [
 ];
 
 let events = [], gcalEvents = [], icloudEvents = [];
+let gcalCalendars = []; // [{id, summary, primary, backgroundColor, accessRole}]
+// 표시할 Google 캘린더 선택은 이 브라우저 localStorage에만 저장한다.
+function gcalSelectedCalendarIds() {
+  try {
+    const saved = JSON.parse(localStorage.getItem('gcalSelectedCalendars') || 'null');
+    if (Array.isArray(saved) && saved.length) return saved;
+  } catch {}
+  const primary = gcalCalendars.find(c => c.primary);
+  return [primary ? primary.id : 'primary'];
+}
+function gcalEventPath(ev, gid) {
+  const cal = ev?.calendarId && ev.calendarId !== 'primary' ? `?calendarId=${encodeURIComponent(ev.calendarId)}` : '';
+  return `/api/gcal/events/${encodeURIComponent(gid)}${cal}`;
+}
+function eventColor(e) {
+  if (e?.source === 'gcal' && e.calendarColor) return e.calendarColor;
+  return itemSpace(e).color;
+}
 let gcalAuthenticated = false, icloudConnected = false;
 // Supabase 연결 정보는 /api/config(Netlify 환경변수) 또는 설정 화면 입력값만 사용한다.
 let _sbUrl = '';
@@ -1188,6 +1222,62 @@ function fmtDate(d) { return `${d.getFullYear()}-${String(d.getMonth()+1).padSta
 function fmtTime(h, m) { return `${String(h).padStart(2,'0')}:${String(m).padStart(2,'0')}`; }
 function parseTime(str) { if (!str) return null; const [h,m] = str.split(':').map(Number); return h*60+m; }
 function today() { return fmtDate(new Date()); }
+
+// ─── 한국 공휴일·음력 (Phase 2-3) ──────────────────────────────────────────
+// 2025~2027 법정공휴일+대체공휴일 내장 데이터 (외부 API 없음).
+// 근거: 「관공서의 공휴일에 관한 규정」 규칙 + 한국천문연구원 달력자료 날짜 대조.
+// 2026년부터 노동절(5/1)·제헌절(7/17)이 공휴일이며 대체공휴일도 적용된다.
+// 설날·추석 연휴는 일요일/다른 공휴일과 겹칠 때, 그 외 대상 공휴일은
+// 토·일요일/다른 공휴일과 겹칠 때 다음 첫 평일이 대체공휴일이다.
+// 신정·현충일은 대체공휴일 대상이 아니다. 2025-01-27은 지정된 임시공휴일.
+// 범위 밖 연도는 공휴일을 표시하지 않는다(데이터 갱신 필요).
+const KR_HOLIDAYS = {
+  '2025-01-01': '신정', '2025-01-27': '임시공휴일', '2025-01-28': '설날 연휴',
+  '2025-01-29': '설날', '2025-01-30': '설날 연휴', '2025-03-01': '삼일절',
+  '2025-03-03': '대체공휴일(삼일절)', '2025-05-05': '어린이날·부처님오신날',
+  '2025-05-06': '대체공휴일(어린이날·부처님오신날)', '2025-06-06': '현충일',
+  '2025-08-15': '광복절', '2025-10-03': '개천절', '2025-10-05': '추석 연휴',
+  '2025-10-06': '추석', '2025-10-07': '추석 연휴', '2025-10-08': '대체공휴일(추석)',
+  '2025-10-09': '한글날', '2025-12-25': '성탄절',
+  '2026-01-01': '신정', '2026-02-16': '설날 연휴', '2026-02-17': '설날',
+  '2026-02-18': '설날 연휴', '2026-03-01': '삼일절', '2026-03-02': '대체공휴일(삼일절)',
+  '2026-05-01': '노동절', '2026-05-05': '어린이날', '2026-05-24': '부처님오신날',
+  '2026-05-25': '대체공휴일(부처님오신날)', '2026-06-06': '현충일',
+  '2026-07-17': '제헌절', '2026-08-15': '광복절', '2026-08-17': '대체공휴일(광복절)',
+  '2026-09-24': '추석 연휴', '2026-09-25': '추석', '2026-09-26': '추석 연휴',
+  '2026-10-03': '개천절', '2026-10-05': '대체공휴일(개천절)', '2026-10-09': '한글날',
+  '2026-12-25': '성탄절',
+  '2027-01-01': '신정', '2027-02-06': '설날 연휴', '2027-02-07': '설날',
+  '2027-02-08': '설날 연휴', '2027-02-09': '대체공휴일(설날)', '2027-03-01': '삼일절',
+  '2027-05-01': '노동절', '2027-05-03': '대체공휴일(노동절)', '2027-05-05': '어린이날',
+  '2027-05-13': '부처님오신날', '2027-06-06': '현충일', '2027-07-17': '제헌절',
+  '2027-07-19': '대체공휴일(제헌절)', '2027-08-15': '광복절',
+  '2027-08-16': '대체공휴일(광복절)', '2027-09-14': '추석 연휴', '2027-09-15': '추석',
+  '2027-09-16': '추석 연휴', '2027-10-03': '개천절', '2027-10-04': '대체공휴일(개천절)',
+  '2027-10-09': '한글날', '2027-10-11': '대체공휴일(한글날)', '2027-12-25': '성탄절',
+  '2027-12-27': '대체공휴일(성탄절)',
+};
+function holidayName(dateStr) { return KR_HOLIDAYS[dateStr] || null; }
+// 음력 변환: Intl 중국력(ca-chinese)을 쓴다. 한국 음력과 같은 삭망 기준이라
+// 2025~2027 설날·추석·부처님오신날 날짜가 한국천문연구원 자료와 일치함을
+// 테스트로 검증했다. 윤달은 month 값의 'bis' 접미사로 구분한다.
+let _lunarFmt = null;
+function lunarLabel(dateStr) {
+  try {
+    if (!_lunarFmt) {
+      _lunarFmt = new Intl.DateTimeFormat('en-u-ca-chinese', {
+        timeZone: 'Asia/Seoul', year: 'numeric', month: 'numeric', day: 'numeric',
+      });
+    }
+    const parts = _lunarFmt.formatToParts(new Date(dateStr + 'T12:00:00+09:00'));
+    const month = parts.find(x => x.type === 'month')?.value || '';
+    const day = parts.find(x => x.type === 'day')?.value || '';
+    if (!month || !day) return null;
+    const leap = month.endsWith('bis');
+    return `음 ${leap ? '윤' : ''}${parseInt(month, 10)}/${parseInt(day, 10)}`;
+  } catch { return null; }
+}
+// ─── 공휴일·음력 끝 ────────────────────────────────────────────────────────
 function minutesToY(min) { return ((min - HOUR_START * 60) / 60) * hourHeight(); }
 function timeToLabel(t) { if (!t) return '종일'; const h = parseInt(t.slice(0,2),10); const m = t.slice(3); const ap = h < 12 ? 'am' : 'pm'; const hh = h % 12 || 12; return m === '00' ? `${hh}${ap}` : `${hh}:${m}${ap}`; }
 function escapeHtml(value) {
@@ -1831,7 +1921,9 @@ function renderPanel() {
     const done = todayEv.filter(isCompleted).length;
     const pct = todayEv.length ? Math.round(done/todayEv.length*100) : 0;
     zero.style.display = '';
-    zero.innerHTML = `<div class="zero-row"><div><div class="muted">Today Zero</div><div class="zero-num">${done}/${todayEv.length}</div></div><div class="muted">${pct}% 완료</div></div><div class="bar"><i style="width:${pct}%"></i></div>`;
+    const hol = holidayName(ds), lun = lunarLabel(ds);
+    zero.innerHTML = ((hol || lun) ? `<div class="muted" style="margin-bottom:6px">${hol ? `<span style="color:#c0392b;font-weight:700">${escapeHtml(hol)}</span>` : ''}${hol && lun ? ' · ' : ''}${lun ? escapeHtml(lun) : ''}</div>` : '')
+      + `<div class="zero-row"><div><div class="muted">Today Zero</div><div class="zero-num">${done}/${todayEv.length}</div></div><div class="muted">${pct}% 완료</div></div><div class="bar"><i style="width:${pct}%"></i></div>`;
     const openInbox = inbox.filter(i => !i.completed && (!activeSpaceId || i.spaceId===activeSpaceId));
     list.innerHTML = todayEv.map(taskHtml).join('') + (openInbox.length ? `<div class="muted" style="padding:8px 4px">아직 시간이 없는 일</div>${openInbox.map(inboxHtml).join('')}` : '') + (!todayEv.length && !openInbox.length ? '<div class="empty">오늘 남은 일이 없습니다. 하루를 비워 두었습니다.</div>' : '');
     return;
@@ -1940,8 +2032,8 @@ function renderCalendar() {
   const fit = cols <= 3 ? ' fit' : '';
   let html = `<div class="time-cal${fit}" style="--cols:${cols}"><div class="cal-head" style="grid-template-columns:${grid}"><div></div>`;
   dates.forEach(d => {
-    const ds=fmtDate(d), isT=ds===today();
-    html += `<div class="head-cell ${isT?'is-today':''}"><div class="dow">${DAYS_KO[d.getDay()]}</div><div class="num">${d.getDate()}</div></div>`;
+    const ds=fmtDate(d), isT=ds===today(), hol=holidayName(ds), lun=lunarLabel(ds);
+    html += `<div class="head-cell ${isT?'is-today':''}${hol || d.getDay()===0 ? ' is-holiday' : ''}"><div class="dow">${DAYS_KO[d.getDay()]}</div><div class="num">${d.getDate()}</div><div class="head-sub">${hol ? `<span class="hol">${escapeHtml(hol)}</span>` : ''}${lun ? escapeHtml(lun) : ''}</div></div>`;
   });
   html += `</div><div class="allday" style="grid-template-columns:${grid}"><div class="allday-label">종일</div>`;
   dates.forEach(d => {
@@ -2008,7 +2100,7 @@ function timeLabel(h){ return h===0?'12am': (h<12? h+'am' : h===12? '12pm' : (h-
 function alldayChip(e, ds) {
   const s=itemSpace(e), si=sourceInfo(e);
   const tip = isMultiDay(e) ? ` title="${escapeHtml(e.title)} · ${escapeHtml(periodLabel(e))}"` : '';
-  return `<div class="allday-item ${isCompleted(e)?'completed':''}${spanClass(e, ds)}" style="--c:${s.color}"${tip} onclick="showDetail('${escapeInlineJs(e.id)}');event.stopPropagation()">
+  return `<div class="allday-item ${isCompleted(e)?'completed':''}${spanClass(e, ds)}" style="--c:${eventColor(e)}"${tip} onclick="showDetail('${escapeInlineJs(e.id)}');event.stopPropagation()">
     <input type="checkbox" ${isCompleted(e)?'checked':''} onclick="event.stopPropagation()" onchange="toggleCompleted('${escapeInlineJs(e.id)}', this.checked)">
     <span>${escapeHtml(e.title)}${e.isOccurrence ? ' 🔁' : ''}${si.badge}${spanTag(e, ds)}</span></div>`;
 }
@@ -2052,7 +2144,7 @@ function timedBlock(e, layout) {
   const col = layout?.col || 0, cols = layout?.cols || 1;
   const left = `calc(${(col / cols) * 100}% + 2px)`;
   const width = `calc(${(1 / cols) * 100}% - 4px)`;
-  return `<div class="block ${isCompleted(e)?'completed':''}${si.cls}" style="--c:${s.color};top:${top}px;height:${height}px;left:${left};width:${width};right:auto" onclick="showDetail('${escapeInlineJs(e.id)}');event.stopPropagation()" draggable="true" ondragstart="onEventDrag(event,'${escapeInlineJs(e.id)}')">
+  return `<div class="block ${isCompleted(e)?'completed':''}${si.cls}" style="--c:${eventColor(e)};top:${top}px;height:${height}px;left:${left};width:${width};right:auto" onclick="showDetail('${escapeInlineJs(e.id)}');event.stopPropagation()" draggable="true" ondragstart="onEventDrag(event,'${escapeInlineJs(e.id)}')">
     <input type="checkbox" ${isCompleted(e)?'checked':''} onclick="event.stopPropagation()" onchange="toggleCompleted('${escapeInlineJs(e.id)}', this.checked)">
     <div><div>${escapeHtml(e.title)}${e.isOccurrence ? ' 🔁' : ''}${si.badge}</div><div class="t">${escapeHtml(e.time)}${e.endTime?' – '+escapeHtml(e.endTime):''}</div></div>
   </div>`;
@@ -2062,22 +2154,25 @@ function renderMonth(wrap) {
   const first=new Date(y,m,1), last=new Date(y,m+1,0), startDow=first.getDay();
   let html='<div class="month">';
   DAYS_KO.forEach(d=>html+=`<div class="mdow">${d}</div>`);
-  for(let i=0;i<startDow;i++){ const d=new Date(y,m,1-startDow+i); html+=`<div class="mday other"><div class="dnum">${d.getDate()}</div></div>`; }
+  for(let i=0;i<startDow;i++){ const d=new Date(y,m,1-startDow+i), ds=fmtDate(d), hol=holidayName(ds);
+    html+=`<div class="mday other${hol || d.getDay()===0 ? ' is-holiday' : ''}"><div class="dnum-row"><div class="dnum">${d.getDate()}</div>${hol ? `<span class="hol-name">${escapeHtml(hol)}</span>` : ''}<span class="lunar">${escapeHtml(lunarLabel(ds) || '')}</span></div></div>`; }
   for(let d=1;d<=last.getDate();d++){
     const ds=fmtDate(new Date(y,m,d));
     const evts=visibleEvents().filter(e=>showsOn(e, ds))
       .sort((a, b) => (isMultiDay(b) - isMultiDay(a)) || a.date.localeCompare(b.date) || (a.time||'').localeCompare(b.time||''));
-    html+=`<div class="mday ${ds===ts?'is-today':''}" onclick="openAddModalWithDate('${ds}')"><div class="dnum">${d}</div>`;
+    const hol=holidayName(ds);
+    html+=`<div class="mday ${ds===ts?'is-today':''}${hol || new Date(y,m,d).getDay()===0 ? ' is-holiday' : ''}" onclick="openAddModalWithDate('${ds}')"><div class="dnum-row"><div class="dnum">${d}</div>${hol ? `<span class="hol-name">${escapeHtml(hol)}</span>` : ''}<span class="lunar">${escapeHtml(lunarLabel(ds) || '')}</span></div>`;
     evts.slice(0,3).forEach(e=>{
       const s=itemSpace(e), multi=isMultiDay(e);
       const showTime = e.time && (!multi || ds===e.date);
-      html+=`<div class="mev ${isCompleted(e)?'completed':''}${spanClass(e, ds)}" style="--c:${s.color}"${multi?` title="${escapeHtml(e.title)} · ${escapeHtml(periodLabel(e))}"`:''} onclick="showDetail('${escapeInlineJs(e.id)}');event.stopPropagation()">${showTime?escapeHtml(e.time)+' ':''}${escapeHtml(e.title)}</div>`;
+      html+=`<div class="mev ${isCompleted(e)?'completed':''}${spanClass(e, ds)}" style="--c:${eventColor(e)}"${multi?` title="${escapeHtml(e.title)} · ${escapeHtml(periodLabel(e))}"`:''} onclick="showDetail('${escapeInlineJs(e.id)}');event.stopPropagation()">${showTime?escapeHtml(e.time)+' ':''}${escapeHtml(e.title)}</div>`;
     });
     if (evts.length>3) html+=`<div class="more">+${evts.length-3}</div>`;
     html+='</div>';
   }
   const rem=Math.ceil((startDow+last.getDate())/7)*7-(startDow+last.getDate());
-  for(let i=1;i<=rem;i++) html+=`<div class="mday other"><div class="dnum">${i}</div></div>`;
+  for(let i=1;i<=rem;i++){ const d=new Date(y,m+1,i), ds=fmtDate(d), hol=holidayName(ds);
+    html+=`<div class="mday other${hol || d.getDay()===0 ? ' is-holiday' : ''}"><div class="dnum-row"><div class="dnum">${i}</div>${hol ? `<span class="hol-name">${escapeHtml(hol)}</span>` : ''}<span class="lunar">${escapeHtml(lunarLabel(ds) || '')}</span></div></div>`; }
   wrap.innerHTML=html+'</div>';
 }
 
@@ -2427,7 +2522,7 @@ async function moveExternalEvent(ev, dateStr, timeStr) {
   };
   if (ev.source === 'gcal') {
     // occurrence면 인스턴스만, 마스터면 시리즈 전체가 이동한다.
-    const res = await gcalFetch(`/api/gcal/events/${ev.gcalId}`, {
+    const res = await gcalFetch(gcalEventPath(ev, ev.gcalId), {
       method: 'PUT', body: JSON.stringify({ ...moved, recurrence: ev.isOccurrence ? null : ev.recurrence }),
     });
     if (!res.ok) throw new Error(`gcal update ${res.status}`);
@@ -2488,7 +2583,7 @@ async function saveEvent(){
     }
     if (editingEventId && editingEventId.startsWith('gcal_')) {
       const gcalEv = gcalEvents.find(e => e.id === editingEventId);
-      const res = await gcalFetch(`/api/gcal/events/${gcalEv.gcalId}`, { method:'PUT', body: JSON.stringify(evt) });
+      const res = await gcalFetch(gcalEventPath(gcalEv, gcalEv.gcalId), { method:'PUT', body: JSON.stringify({ ...evt, calendarId: gcalEv.calendarId, calendarName: gcalEv.calendarName, calendarColor: gcalEv.calendarColor }) });
       if (!res.ok) throw new Error(`gcal update ${res.status}`);
       const idx = gcalEvents.findIndex(e => e.id === editingEventId);
       const saved = withSavedSpace(await res.json(), evt.spaceId);
@@ -2522,7 +2617,8 @@ async function saveEvent(){
     } else if (editingEventId) {
       await apiUpdate(editingEventId, evt);
     } else if ((document.getElementById('saveTarget')?.value || 'local') === 'gcal' && gcalAuthenticated) {
-      const res = await gcalFetch('/api/gcal/events', { method:'POST', body: JSON.stringify(evt) });
+      const targetCal = gcalCalendars.find(c => c.id === document.getElementById('gcalTargetCalendar')?.value);
+      const res = await gcalFetch('/api/gcal/events', { method:'POST', body: JSON.stringify({ ...evt, calendarId: targetCal?.id || 'primary', calendarName: targetCal?.summary || null, calendarColor: targetCal?.backgroundColor || null }) });
       if (!res.ok) throw new Error(`gcal create ${res.status}`);
       gcalEvents.push(withSavedSpace(await res.json(), evt.spaceId));
       await persistEventMetaNow();
@@ -2607,6 +2703,7 @@ function showDetail(id){
   }
   body+=`<div class="detail-row"><div>🕐</div><div><div class="muted">시간</div>${e.time?escapeHtml(e.time)+(e.endTime?' – '+escapeHtml(e.endTime):''):'종일'}</div></div>`;
   body+=`<div class="detail-row"><div><span class="chip" style="--c:${s.color};width:10px;height:10px"></span></div><div><div class="muted">스페이스</div>${escapeHtml(s.name)}</div></div>`;
+  if (e.source === 'gcal' && e.calendarName) body+=`<div class="detail-row"><div><span class="chip" style="--c:${escapeHtml(e.calendarColor || '#34a853')};width:10px;height:10px"></span></div><div><div class="muted">Google 캘린더</div>${escapeHtml(e.calendarName)}</div></div>`;
   if (e.recurrence) body+=`<div class="detail-row"><div>🔁</div><div><div class="muted">반복</div>${escapeHtml(recurrenceLabel(e.recurrence))}</div></div>`;
   if (e.reminderMinutes?.length) body+=`<div class="detail-row"><div>⏰</div><div><div class="muted">알림</div>${escapeHtml(reminderLabel(e.reminderMinutes))}</div></div>`;
   if (e.location) body+=`<div class="detail-row"><div>🔗</div><div><div class="muted">장소 / 링크</div>${escapeHtml(e.location)}</div></div>`;
@@ -2625,7 +2722,7 @@ async function deleteCurrentEvent(){
     if (!scope) return;
     try {
       const gid = scope === 'all' ? currentEv.gcalMasterId : currentEv.gcalId;
-      const res = await gcalFetch(`/api/gcal/events/${gid}`, { method: 'DELETE' });
+      const res = await gcalFetch(gcalEventPath(currentEv, gid), { method: 'DELETE' });
       if (!res.ok) throw new Error(`gcal delete ${res.status}`);
       if (scope === 'all') delete eventMeta[currentEv.masterId];
       delete eventMeta[currentEventId];
@@ -2672,7 +2769,7 @@ async function deleteCurrentEvent(){
   try {
     if (currentEventId.startsWith('gcal_')) {
       const gcalEv = gcalEvents.find(e => e.id === currentEventId);
-      const res = await gcalFetch(`/api/gcal/events/${gcalEv.gcalId}`, { method:'DELETE' });
+      const res = await gcalFetch(gcalEventPath(gcalEv, gcalEv.gcalId), { method:'DELETE' });
       if (!res.ok) throw new Error(`gcal delete ${res.status}`);
       gcalEvents = gcalEvents.filter(e => e.id !== currentEventId);
       delete eventMeta[currentEventId]; persistEventMetaNow();
@@ -2714,7 +2811,7 @@ async function editCurrentEvent(){
       target = e;
     } else if (e.source === 'gcal') {
       try {
-        const res = await gcalFetch(`/api/gcal/events/${e.gcalMasterId}`);
+        const res = await gcalFetch(gcalEventPath(e, e.gcalMasterId));
         if (!res.ok) throw new Error(`gcal fetch ${res.status}`);
         target = withSavedSpace(await res.json(), e.spaceId);
       } catch (err) { showToast('반복 일정을 불러오지 못했습니다: ' + err.message, 8000); return; }
@@ -2836,12 +2933,49 @@ function renderAll(){ renderSpaces(); renderPanel(); renderCalendar(); }
 async function checkGCalAuth() {
   try { const r = await gcalFetch('/api/auth/status'); gcalAuthenticated = (await r.json()).authenticated; }
   catch { gcalAuthenticated = false; }
-  updateGCalUI(); if (gcalAuthenticated) loadGCalEvents();
+  updateGCalUI(); if (gcalAuthenticated) { await loadGCalCalendars(); loadGCalEvents(); }
+}
+async function loadGCalCalendars() {
+  try {
+    const r = await gcalFetch('/api/gcal/calendars');
+    if (!r.ok) throw new Error('calendar list failed');
+    gcalCalendars = await r.json();
+  } catch { gcalCalendars = []; }
+  renderGCalCalendarSettings();
+  renderGCalTargetOptions();
+}
+function renderGCalCalendarSettings() {
+  const box = document.getElementById('gcalCalendarList');
+  if (!box) return;
+  if (!gcalCalendars.length) { box.innerHTML = '<div class="muted">캘린더 목록을 불러오지 못했습니다. 기본 캘린더만 표시합니다.</div>'; return; }
+  const selected = new Set(gcalSelectedCalendarIds());
+  box.innerHTML = gcalCalendars.map(c => `
+    <label class="gcal-cal-row">
+      <input type="checkbox" ${selected.has(c.id) ? 'checked' : ''} onchange="toggleGCalCalendar('${escapeInlineJs(c.id)}', this.checked)">
+      <span class="chip" style="--c:${escapeHtml(c.backgroundColor || '#34a853')}"></span>
+      <span>${escapeHtml(c.summary)}${c.primary ? ' (기본)' : ''}</span>
+      ${c.accessRole === 'reader' || c.accessRole === 'freeBusyReader' ? '<span class="muted role">읽기 전용</span>' : ''}
+    </label>`).join('');
+}
+async function toggleGCalCalendar(id, checked) {
+  const selected = new Set(gcalSelectedCalendarIds());
+  if (checked) selected.add(id); else selected.delete(id);
+  if (!selected.size) { showToast('표시할 캘린더를 하나 이상 선택하세요'); renderGCalCalendarSettings(); return; }
+  localStorage.setItem('gcalSelectedCalendars', JSON.stringify([...selected]));
+  await loadGCalEvents();
+}
+function renderGCalTargetOptions() {
+  const sel = document.getElementById('gcalTargetCalendar');
+  if (!sel) return;
+  const writable = gcalCalendars.filter(c => c.accessRole === 'owner' || c.accessRole === 'writer');
+  sel.innerHTML = (writable.length ? writable : [{ id: 'primary', summary: '기본 캘린더', primary: true }])
+    .map(c => `<option value="${escapeHtml(c.id)}"${c.primary ? ' selected' : ''}>${escapeHtml(c.summary)}${c.primary ? ' (기본)' : ''}</option>`).join('');
 }
 async function loadGCalEvents() {
   if (!gcalAuthenticated) return;
   try {
-    const r = await gcalFetch('/api/gcal/events');
+    const ids = gcalSelectedCalendarIds();
+    const r = await gcalFetch(`/api/gcal/events?calendarIds=${encodeURIComponent(ids.join(','))}`);
     if (r.status === 401) { gcalAuthenticated=false; updateGCalUI(); return; }
     if (!r.ok) throw new Error('gcal fetch failed');
     gcalEvents = await r.json();
@@ -2905,14 +3039,14 @@ function loginWithGoogle() {
       const popup = window.open(url, 'google-auth', 'width=520,height=620,left=200,top=100');
       if (!popup) { showToast('팝업이 차단되었습니다', 5000); return; }
       const onMsg = async (e) => {
-        if (e.data === 'google_auth_success') { window.removeEventListener('message', onMsg); gcalAuthenticated=true; updateGCalUI(); await loadGCalEvents(); showToast('Google 캘린더가 연결되었습니다'); }
+        if (e.data === 'google_auth_success') { window.removeEventListener('message', onMsg); gcalAuthenticated=true; updateGCalUI(); await loadGCalCalendars(); await loadGCalEvents(); showToast('Google 캘린더가 연결되었습니다'); }
         else if (e.data === 'google_auth_error') { window.removeEventListener('message', onMsg); showToast('Google 로그인 실패. 팝업의 오류 문구와 리디렉션 URI를 확인하세요', 7000); }
       };
       window.addEventListener('message', onMsg);
     }).catch(e => showToast('Google 로그인 실패: '+e.message, 7000));
 }
-async function logoutGCal() { await gcalFetch('/api/auth/logout', { method:'POST' }); gcalAuthenticated=false; gcalEvents=[]; updateGCalUI(); renderAll(); }
-async function refreshGCal() { await loadGCalEvents(); showToast('Google 캘린더를 새로고침했습니다'); }
+async function logoutGCal() { await gcalFetch('/api/auth/logout', { method:'POST' }); gcalAuthenticated=false; gcalEvents=[]; gcalCalendars=[]; updateGCalUI(); renderAll(); }
+async function refreshGCal() { await loadGCalCalendars(); await loadGCalEvents(); showToast('Google 캘린더를 새로고침했습니다'); }
 
 async function checkICloudStatus() {
   if (!icloudToken()) { icloudConnected=false; updateICloudUI({ configured:false, connected:false, error:'Netlify에 설정한 연동 토큰을 입력하세요.' }); return; }
@@ -2960,6 +3094,8 @@ async function saveICloudToken() {
 async function refreshICloud() { await loadICloudEvents(); showToast('iCloud 캘린더를 새로고침했습니다'); }
 function setSaveTarget(target) {
   const el=document.getElementById('saveTarget'); if (el) el.value=target;
+  const calSel=document.getElementById('gcalTargetCalendar');
+  if (calSel) { calSel.style.display = target === 'gcal' ? '' : 'none'; if (target === 'gcal') renderGCalTargetOptions(); }
   ['local','gcal','icloud'].forEach(t => { const b=document.getElementById('save'+t[0].toUpperCase()+t.slice(1)); if (b) b.classList.toggle('active', t===target); });
 }
 
