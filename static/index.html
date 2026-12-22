@@ -316,6 +316,13 @@
   .actual-toast button { border:1px solid rgba(255,255,255,.35); background:none; color:#fff; border-radius:99px; padding:3px 9px; font-size:12px; cursor:pointer; }
   .overdue-row { display:flex; gap:10px; align-items:center; border:1px solid var(--border); border-radius:10px; padding:10px 12px; }
   .overdue-row select { margin-left:auto; }
+  .review-sec { border:1px solid var(--border); border-radius:10px; padding:12px; }
+  .review-sec h4 { margin:0 0 8px; font-size:13px; }
+  .review-bar-row { display:flex; align-items:center; gap:8px; font-size:12px; margin:5px 0; }
+  .review-bar-row .rb-name { width:64px; flex:none; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .review-bar { flex:1; height:10px; background:var(--accent-soft, #eee); border-radius:99px; overflow:hidden; }
+  .review-bar > div { height:100%; border-radius:99px; }
+  .review-bar-row input { width:52px; font-size:11px; padding:2px 4px; border:1px solid var(--border); border-radius:6px; background:var(--surface); color:var(--text); }
   .kbd { font-size: 10px; border: 1px solid var(--border); border-radius: 4px; padding: 0 4px; color: var(--muted); }
 
   .time-fields-disabled { opacity: .4; pointer-events: none; }
@@ -530,6 +537,7 @@
             <label><input type="checkbox" id="fltCompleted" checked onchange="applyFilters()"> 완료 일정 보기</label>
           </div>
         </div>
+        <button class="ghost" onclick="openReview()" title="주간 회고와 학습">회고</button>
         <button class="ghost" onclick="openSearch()" title="일정 검색 (/)">검색</button>
         <button class="primary" onclick="openAddModal()">+ 블록</button>
       </div>
@@ -545,6 +553,16 @@
     <div class="modal-f">
       <button class="ghost" onclick="closeModal('planModal')">취소</button>
       <button class="primary" id="planApproveBtn" onclick="approvePlan()">선택한 항목 배치</button>
+    </div>
+  </div>
+</div>
+
+<div class="overlay" id="reviewModal" style="display:none" onclick="closeModalOnOverlay(event)">
+  <div class="modal">
+    <div class="modal-h"><h3>회고와 학습</h3><button class="icon-btn" onclick="closeModal('reviewModal')">✕</button></div>
+    <div class="modal-b" id="reviewBody"></div>
+    <div class="modal-f">
+      <button class="primary" onclick="closeModal('reviewModal')">닫기</button>
     </div>
   </div>
 </div>
@@ -762,7 +780,7 @@
         <h4>계정</h4>
         <div class="muted" id="authAccountEmail" style="margin-bottom:8px">로그인 정보를 확인하는 중…</div>
         <button class="ghost" id="authLogoutBtn" onclick="signOut()" style="display:none">로그아웃</button>
-        <div class="muted" style="margin-top:8px">빌드 2026-12-22b</div>
+        <div class="muted" style="margin-top:8px">빌드 2026-12-22c</div>
       </div>
       <div class="set-card">
         <h4>Supabase</h4>
@@ -1057,6 +1075,7 @@ async function persistInboxNow() {
         priority: ['high', 'mid', 'low'].includes(item.priority) ? item.priority : 'mid',
         estimated_minutes: item.estimatedMinutes || null,
         actual_minutes: item.actualMinutes || null,
+        postponed_count: item.postponedCount || 0,
         deadline: item.deadline ? item.deadline + 'T23:59:59+09:00' : null,
         energy: ['focus','normal','light'].includes(item.energy) ? item.energy : null,
         completed_at: item.completed ? new Date().toISOString() : null,
@@ -1144,7 +1163,7 @@ async function loadCloudState() {
   if (!_sbUrl || !_sbKey || !currentUserId()) return;
   const [spaceRows, taskRows, noteRows, metaRows] = await Promise.all([
     sbRest('spaces?select=id,legacy_id,name,color,sort_order&order=sort_order.asc,created_at.asc'),
-    sbRest('tasks?select=id,legacy_id,space_id,title,note,status,priority,estimated_minutes,actual_minutes,deadline,energy,created_at&legacy_id=not.is.null&status=in.(inbox,done)&order=created_at.desc'),
+    sbRest('tasks?select=id,legacy_id,space_id,title,note,status,priority,estimated_minutes,actual_minutes,deadline,energy,postponed_count,created_at&legacy_id=not.is.null&status=in.(inbox,done)&order=created_at.desc'),
     sbRest('notes?select=id,legacy_id,space_id,title,body,created_at&legacy_id=not.is.null&order=created_at.desc'),
     sbRest('app_events?select=legacy_id,space_id,completed&source=neq.local&legacy_id=not.is.null'),
   ]);
@@ -1156,6 +1175,7 @@ async function loadCloudState() {
     id: r.id, legacyId: r.legacy_id, title: r.title, note: r.note,
     spaceId: r.space_id, completed: r.status === 'done',
     priority: r.priority, estimatedMinutes: r.estimated_minutes || null, actualMinutes: r.actual_minutes || null,
+    postponedCount: r.postponed_count || 0,
     deadline: r.deadline ? new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Seoul',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date(r.deadline)) : null,
     energy: r.energy || null,
     createdAt: Date.parse(r.created_at) || Date.now(),
@@ -2005,6 +2025,272 @@ function selectOverdue(events, todayStr) {
       && e.date < todayStr && !(e.endDate && e.endDate >= todayStr))
     .sort((a, b) => a.date.localeCompare(b.date) || String(a.time).localeCompare(String(b.time)));
 }
+// ─── 회고·학습 통계 (순수 로직, tests/review.test.js가 검증) ─────────────
+// 원칙: 통계로 압박하지 않는다. 다음 계획을 현실적으로 만드는 데만 쓴다.
+function reviewShiftDate(ds, days) {
+  const d = new Date(ds + 'T00:00:00Z');
+  d.setUTCDate(d.getUTCDate() + days);
+  return d.toISOString().slice(0, 10);
+}
+function reviewWeekRange(ds) {
+  const dow = new Date(ds + 'T00:00:00Z').getUTCDay(); // 0=일
+  const start = reviewShiftDate(ds, -((dow + 6) % 7)); // 월요일 시작
+  return { start, end: reviewShiftDate(start, 6) };
+}
+function reviewMonthRange(ds) {
+  const [y, m] = ds.split('-').map(Number);
+  const last = new Date(Date.UTC(y, m, 0)).getUTCDate();
+  return { start: ds.slice(0, 8) + '01', end: ds.slice(0, 8) + String(last).padStart(2, '0') };
+}
+function reviewEventMinutes(e) {
+  if (!e || e.allDay || !e.time) return 0;
+  const start = schedToMin(e.time);
+  let end = schedToMin(e.endTime);
+  if (start == null) return 0;
+  if (end == null || end <= start) end = start + 60;
+  return end - start;
+}
+// 기간 요약: 스페이스별 계획/실제 시간, 완료율, 날짜별 완료 시간.
+// actualMap: {eventId: {minutes}} — 완료 일정의 실제 소요 기록이 있으면 우선한다.
+function summarizePeriod(events, actualMap, start, end) {
+  const bySpace = new Map();
+  const byDate = new Map();
+  let total = 0, completed = 0, plannedMinutes = 0, actualMinutes = 0;
+  (events || []).forEach(e => {
+    if (!e.date || e.date < start || e.date > end) return;
+    const key = e.spaceId || e.spaceName || '기타';
+    if (!bySpace.has(key)) bySpace.set(key, {
+      spaceId: e.spaceId || null, spaceName: e.spaceName || '기타',
+      plannedMinutes: 0, actualMinutes: 0, total: 0, completed: 0,
+    });
+    const sp = bySpace.get(key);
+    const planned = reviewEventMinutes(e);
+    sp.total += 1; total += 1;
+    sp.plannedMinutes += planned; plannedMinutes += planned;
+    if (e.completed) {
+      const recorded = actualMap && actualMap[e.id] && actualMap[e.id].minutes;
+      const actual = recorded ? Number(recorded) : planned;
+      sp.completed += 1; completed += 1;
+      sp.actualMinutes += actual; actualMinutes += actual;
+      const day = byDate.get(e.date) || { date: e.date, minutes: 0, count: 0 };
+      day.minutes += actual; day.count += 1;
+      byDate.set(e.date, day);
+    }
+  });
+  const spaces = [...bySpace.values()].map(sp => ({
+    ...sp,
+    completionRate: sp.total ? sp.completed / sp.total : null,
+    share: actualMinutes ? sp.actualMinutes / actualMinutes : 0,
+  })).sort((a, b) => b.actualMinutes - a.actualMinutes);
+  const days = [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date));
+  const mostFocusedDay = days.length
+    ? [...days].sort((a, b) => b.minutes - a.minutes || b.count - a.count)[0] : null;
+  return {
+    start, end, spaces, days, mostFocusedDay,
+    total, completed, plannedMinutes, actualMinutes,
+    completionRate: total ? completed / total : null,
+  };
+}
+// 삶의 균형: 실제 비율과 목표 비율(%)의 차이. 목표가 없으면 diff는 null.
+function balanceShares(spaceStats, goals) {
+  return (spaceStats || []).map(sp => {
+    const sharePct = Math.round((sp.share || 0) * 100);
+    const goal = goals && (goals[sp.spaceId] ?? goals[sp.spaceName]);
+    const goalPct = goal == null || goal === '' ? null : Number(goal);
+    return { ...sp, sharePct, goalPct, diffPct: goalPct == null ? null : sharePct - goalPct };
+  });
+}
+function reviewKeyword(title) {
+  const tokens = String(title || '').trim().split(/[\s·,()[\]/-]+/).filter(t => t.length >= 2);
+  return tokens[0] || null;
+}
+// 소요 시간 패턴: 키워드/스페이스별 예상 대비 실제 비율 (3건 이상만).
+// records: {title, spaceName, estimated, actual}
+function estimatePatterns(records, minCount) {
+  const need = minCount ?? 3;
+  const groups = new Map();
+  (records || []).forEach(r => {
+    const est = Number(r.estimated), act = Number(r.actual);
+    if (!est || !act || est <= 0 || act <= 0) return;
+    const ratio = act / est;
+    const kw = reviewKeyword(r.title);
+    if (kw) {
+      const k = 'kw:' + kw;
+      if (!groups.has(k)) groups.set(k, { kind: 'keyword', key: kw, label: kw, ratios: [] });
+      groups.get(k).ratios.push(ratio);
+    }
+    if (r.spaceName) {
+      const k = 'sp:' + r.spaceName;
+      if (!groups.has(k)) groups.set(k, { kind: 'space', key: r.spaceName, label: r.spaceName + ' 스페이스', ratios: [] });
+      groups.get(k).ratios.push(ratio);
+    }
+  });
+  return [...groups.values()]
+    .filter(g => g.ratios.length >= need)
+    .map(g => {
+      const avg = g.ratios.reduce((a, b) => a + b, 0) / g.ratios.length;
+      return {
+        kind: g.kind, key: g.key, label: g.label, count: g.ratios.length,
+        ratio: Math.min(2.5, Math.max(0.5, Math.round(avg * 10) / 10)),
+      };
+    })
+    .sort((a, b) => b.count - a.count);
+}
+function correctionFor(title, spaceName, patterns) {
+  const list = patterns || [];
+  const kw = list.find(p => p.kind === 'keyword' && String(title || '').includes(p.key));
+  if (kw) return kw;
+  return list.find(p => p.kind === 'space' && p.key === spaceName) || null;
+}
+function applyCorrection(minutes, pattern) {
+  const base = Math.max(5, Math.floor(minutes) || 30);
+  if (!pattern || !pattern.ratio || pattern.ratio === 1) return base;
+  return Math.max(5, Math.round(base * pattern.ratio / 5) * 5);
+}
+// 미루기 패턴: 지난 일정의 요일·시간대·스페이스별 미완료 비율.
+function postponePatterns(events, todayStr) {
+  const past = (events || []).filter(e => e.date && e.date < todayStr && e.time && !e.allDay);
+  function bucket(keyFn) {
+    const map = new Map();
+    past.forEach(e => {
+      const key = keyFn(e);
+      if (key == null) return;
+      const b = map.get(key) || { key, total: 0, incomplete: 0 };
+      b.total += 1;
+      if (!e.completed) b.incomplete += 1;
+      map.set(key, b);
+    });
+    return [...map.values()]
+      .map(b => ({ ...b, rate: b.total ? b.incomplete / b.total : 0 }))
+      .sort((a, b) => b.rate - a.rate || b.total - a.total);
+  }
+  const dowNames = ['일요일', '월요일', '화요일', '수요일', '목요일', '금요일', '토요일'];
+  return {
+    total: past.length,
+    sufficient: past.length >= 5,
+    byWeekday: bucket(e => dowNames[new Date(e.date + 'T00:00:00Z').getUTCDay()]),
+    byTimeBand: bucket(e => {
+      const m = schedToMin(e.time);
+      return m < 12 * 60 ? '오전' : m < 18 * 60 ? '오후' : '저녁';
+    }),
+    bySpace: bucket(e => e.spaceName || '기타'),
+  };
+}
+// ─── 회고·학습 UI ─────────────────────────────────────────────────────────
+function loadActualMap() {
+  try { return JSON.parse(localStorage.getItem('actualMinutesV1') || '{}'); } catch { return {}; }
+}
+function loadReviewGoals() {
+  try { return JSON.parse(localStorage.getItem('reviewGoalsV1') || '{}'); } catch { return {}; }
+}
+function reviewEvents() {
+  return allEvents().map(e => ({ ...e, spaceName: spaceOf(e.spaceId).name }));
+}
+function estimateRecords() {
+  const records = [];
+  inbox.filter(i => i.completed && i.estimatedMinutes && i.actualMinutes)
+    .forEach(i => records.push({
+      title: i.title, spaceName: spaceOf(i.spaceId).name,
+      estimated: i.estimatedMinutes, actual: i.actualMinutes,
+    }));
+  const actualMap = loadActualMap();
+  const byId = Object.fromEntries(reviewEvents().map(e => [e.id, e]));
+  Object.entries(actualMap).forEach(([id, rec]) => {
+    const ev = byId[id];
+    const planned = ev ? reviewEventMinutes(ev) : 0;
+    if (planned && rec.minutes) records.push({
+      title: rec.title || ev.title, spaceName: ev.spaceName,
+      estimated: planned, actual: rec.minutes,
+    });
+  });
+  return records;
+}
+function currentEstimatePatterns() {
+  return estimatePatterns(estimateRecords(), 3);
+}
+function fmtReviewMinutes(min) {
+  if (!min) return '0분';
+  const h = Math.floor(min / 60), m = min % 60;
+  return h ? (m ? `${h}시간 ${m}분` : `${h}시간`) : `${m}분`;
+}
+function openReview() {
+  const ds = today();
+  const evs = reviewEvents();
+  const actualMap = loadActualMap();
+  const week = reviewWeekRange(ds);
+  const month = reviewMonthRange(ds);
+  const wk = summarizePeriod(evs, actualMap, week.start, week.end);
+  const mo = summarizePeriod(evs, actualMap, month.start, month.end);
+  const goals = loadReviewGoals();
+  const balance = balanceShares(wk.spaces, goals);
+  const patterns = currentEstimatePatterns();
+  const postpone = postponePatterns(evs, ds);
+  const postponedItems = inbox.filter(i => (i.postponedCount || 0) > 0)
+    .sort((a, b) => b.postponedCount - a.postponedCount).slice(0, 5);
+  const pct = r => r == null ? '—' : Math.round(r * 100) + '%';
+  const spaceColor = name => (spaces.find(sp => sp.name === name) || {}).color || '#7aa2d4';
+
+  const weekHtml = wk.total
+    ? `<div class="muted" style="margin-bottom:6px">${week.start.slice(5)} ~ ${week.end.slice(5)} · 완료 ${wk.completed}/${wk.total}개 (${pct(wk.completionRate)}) · 실제 투입 ${fmtReviewMinutes(wk.actualMinutes)} (계획 ${fmtReviewMinutes(wk.plannedMinutes)})</div>`
+      + wk.spaces.map(sp => `<div class="review-bar-row"><span class="rb-name">${escapeHtml(sp.spaceName)}</span>
+          <span class="review-bar"><div style="width:${Math.round(sp.share * 100)}%;background:${escapeHtml(spaceColor(sp.spaceName))}"></div></span>
+          <span>${fmtReviewMinutes(sp.actualMinutes)} · 완료 ${pct(sp.completionRate)}</span></div>`).join('')
+    : '<div class="muted">이번 주 기록이 아직 없어요. 일정을 완료로 표시하면 여기에 쌓입니다.</div>';
+
+  const balanceHtml = balance.length
+    ? balance.map(sp => `<div class="review-bar-row"><span class="rb-name">${escapeHtml(sp.spaceName)}</span>
+        <span class="review-bar"><div style="width:${sp.sharePct}%;background:${escapeHtml(spaceColor(sp.spaceName))}"></div></span>
+        <span>${sp.sharePct}%${sp.goalPct != null ? ` / 목표 ${sp.goalPct}% (${sp.diffPct > 0 ? '+' : ''}${sp.diffPct}%p)` : ''}</span>
+        <input type="number" min="0" max="100" class="review-goal" data-space="${escapeHtml(sp.spaceId || sp.spaceName)}" value="${sp.goalPct ?? ''}" placeholder="목표%"></div>`).join('')
+      + '<button class="ghost" style="margin-top:6px" onclick="saveReviewGoals()">목표 비율 저장</button>'
+      + '<div class="muted" style="margin-top:4px">비율이 목표와 달라도 괜찮아요. 다음 주 계획을 현실적으로 잡는 참고로만 보세요.</div>'
+    : '<div class="muted">스페이스별 기록이 쌓이면 균형을 보여드려요.</div>';
+
+  const patternHtml = patterns.length
+    ? patterns.map(p => `<div class="muted" style="margin:3px 0">· ${escapeHtml(p.label)}${p.kind === 'keyword' ? ' 관련 일정' : ''}은 평균 예상보다 <b>${p.ratio}배</b> 걸렸어요 (${p.count}건). 자동 배치 때 예상 시간을 보정해 적용합니다.</div>`).join('')
+    : '<div class="muted">예상과 실제 소요 기록이 3건 이상 쌓이면 패턴을 알려드려요. 완료할 때 실제 소요를 가볍게 기록해 보세요.</div>';
+
+  const postponeHtml = !postpone.sufficient
+    ? '<div class="muted">데이터가 쌓이면 보여드려요.</div>'
+    : [['요일', postpone.byWeekday], ['시간대', postpone.byTimeBand], ['스페이스', postpone.bySpace]]
+        .map(([label, rows]) => {
+          const top = rows.filter(r => r.total >= 2 && r.incomplete > 0)[0];
+          return top
+            ? `<div class="muted" style="margin:3px 0">· ${label}: ${escapeHtml(top.key)}에 미완료가 상대적으로 많아요 (${top.incomplete}/${top.total}개). 그 시간대엔 여유를 더 두면 계획이 현실적이 됩니다.</div>`
+            : '';
+        }).join('') || '<div class="muted">특별히 몰리는 패턴은 없어요. 지금 리듬이 잘 맞고 있습니다.</div>';
+
+  const postponedHtml = postponedItems.length
+    ? '<div class="muted" style="margin-top:6px">자주 미룬 항목</div>'
+      + postponedItems.map(i => `<div class="muted" style="margin:3px 0">· ${escapeHtml(i.title)} (${i.postponedCount}회) — 더 작게 쪼개거나 시간을 넉넉히 잡아보세요.</div>`).join('')
+    : '';
+
+  const monthHtml = mo.total
+    ? `<div class="muted">${month.start.slice(0, 7)} · 완료 블록 ${mo.completed}개 · 실제 투입 ${fmtReviewMinutes(mo.actualMinutes)}`
+      + (mo.mostFocusedDay ? ` · 가장 집중한 날 ${mo.mostFocusedDay.date.slice(5)} (${fmtReviewMinutes(mo.mostFocusedDay.minutes)})` : '')
+      + '</div>'
+      + mo.spaces.map(sp => `<div class="review-bar-row"><span class="rb-name">${escapeHtml(sp.spaceName)}</span>
+          <span class="review-bar"><div style="width:${Math.round(sp.share * 100)}%;background:${escapeHtml(spaceColor(sp.spaceName))}"></div></span>
+          <span>${fmtReviewMinutes(sp.actualMinutes)}</span></div>`).join('')
+    : '<div class="muted">이번 달 기록이 아직 없어요.</div>';
+
+  document.getElementById('reviewBody').innerHTML =
+    `<div class="review-sec"><h4>이번 주 돌아보기</h4>${weekHtml}</div>`
+    + `<div class="review-sec"><h4>삶의 균형 (이번 주)</h4>${balanceHtml}</div>`
+    + `<div class="review-sec"><h4>소요 시간 학습</h4>${patternHtml}</div>`
+    + `<div class="review-sec"><h4>미루기 패턴</h4>${postponeHtml}${postponedHtml}</div>`
+    + `<div class="review-sec"><h4>이번 달 돌아보기</h4>${monthHtml}</div>`;
+  document.getElementById('reviewModal').style.display = 'flex';
+}
+function saveReviewGoals() {
+  const goals = {};
+  document.querySelectorAll('.review-goal').forEach(el => {
+    if (el.value !== '') goals[el.dataset.space] = Math.min(100, Math.max(0, Number(el.value) || 0));
+  });
+  localStorage.setItem('reviewGoalsV1', JSON.stringify(goals));
+  showToast('목표 비율을 저장했습니다');
+  openReview();
+}
 // ─── 자동 배치 UI ─────────────────────────────────────────────────────────
 function loadSchedRules() {
   try { return JSON.parse(localStorage.getItem('schedRulesV1') || '{}'); } catch { return {}; }
@@ -2051,11 +2337,20 @@ function schedRulesBundle() {
   };
 }
 function inboxPlanTasks() {
-  return inbox.filter(i => !i.completed).map(i => ({
-    id: i.id, kind: 'inbox', title: i.title, estimatedMinutes: i.estimatedMinutes,
-    deadline: i.deadline, priority: i.priority || 'mid', energy: i.energy,
-    spaceId: i.spaceId, spaceName: spaceOf(i.spaceId).name,
-  }));
+  const patterns = currentEstimatePatterns();
+  return inbox.filter(i => !i.completed).map(i => {
+    const spaceName = spaceOf(i.spaceId).name;
+    const base = i.estimatedMinutes || 30;
+    const pattern = correctionFor(i.title, spaceName, patterns);
+    const corrected = applyCorrection(base, pattern);
+    return {
+      id: i.id, kind: 'inbox', title: i.title, estimatedMinutes: corrected,
+      deadline: i.deadline, priority: i.priority || 'mid', energy: i.energy,
+      spaceId: i.spaceId, spaceName,
+      correction: pattern && corrected !== base
+        ? { label: pattern.label, ratio: pattern.ratio, original: base } : null,
+    };
+  });
 }
 function renderPlanPreview(title) {
   document.getElementById('planTitle').textContent = title;
@@ -2072,7 +2367,7 @@ function renderPlanPreview(title) {
             return `<label class="plan-row"><input type="checkbox" class="plan-check" value="${escapeHtml(p.taskId)}" checked>
               <div><div class="plan-time">${p.start}–${p.end}${old}</div>
               <div>${escapeHtml(t.title)}</div>
-              <div class="muted">${escapeHtml(t.spaceName)} · ${t.estimatedMinutes || 30}분${t.deadline ? ' · 마감 ' + escapeHtml(String(t.deadline).slice(5, 10)) : ''}</div></div></label>`;
+              <div class="muted">${escapeHtml(t.spaceName)} · ${t.estimatedMinutes || 30}분${t.correction ? ` (예상 ${t.correction.original}분 → ${escapeHtml(t.correction.label)} 패턴 ×${t.correction.ratio} 보정)` : ''}${t.deadline ? ' · 마감 ' + escapeHtml(String(t.deadline).slice(5, 10)) : ''}</div></div></label>`;
           }).join('')
         : '<div class="empty">오늘 배치할 수 있는 항목이 없습니다.</div>')
       + (currentPlan.unplaced.length
@@ -3753,7 +4048,7 @@ function startAlarmChecker(){ requestNotifPermission(); checkUpcomingEvents(); i
 document.addEventListener('keydown', e => {
   if (!authSession) return; // 로그인 게이트에서는 단축키 비활성
   const typing = e.target.matches('input,textarea');
-  if (e.key==='Escape') { ['addModal','detailModal','settingsModal','searchModal','scopeModal','filterPop'].forEach(id => { const el=document.getElementById(id); if (el) el.style.display = id==='filterPop'?'none':'none'; }); if (scopeResolve) closeScopeModal(null); if (typing) e.target.blur(); return; }
+  if (e.key==='Escape') { ['addModal','detailModal','settingsModal','searchModal','scopeModal','filterPop','reviewModal','planModal','overdueModal'].forEach(id => { const el=document.getElementById(id); if (el) el.style.display = id==='filterPop'?'none':'none'; }); if (scopeResolve) closeScopeModal(null); if (typing) e.target.blur(); return; }
   if (typing) return;
   if (e.key==='/') { openSearch(); e.preventDefault(); }
   if (e.key==='c' || e.key==='C') { setPanel('inbox'); document.getElementById('captureInput').focus(); e.preventDefault(); }
