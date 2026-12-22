@@ -296,6 +296,7 @@
   .toast button { border: none; background: none; color: #f0b429; font-size: 13px; font-weight: 700; cursor: pointer; padding: 2px 0; white-space: nowrap; }
   .now-line { position: absolute; left: 0; right: 0; height: 0; border-top: 2px solid #d64541; z-index: 3; pointer-events: none; }
   .now-line::before { content: ''; position: absolute; left: -1px; top: -5px; width: 8px; height: 8px; border-radius: 50%; background: #d64541; }
+  .capture-card { border:1px solid var(--border); border-radius:12px; padding:10px 12px; margin-top:8px; }
   .search-results { display: flex; flex-direction: column; gap: 6px; max-height: 52vh; overflow-y: auto; }
   .search-result { text-align: left; border: 1px solid var(--border); background: var(--surface); border-radius: 10px; padding: 9px 11px; cursor: pointer; color: var(--text); width: 100%; }
   .search-result:hover { background: var(--accent-soft); }
@@ -538,6 +539,7 @@
           </div>
         </div>
         <button class="ghost" onclick="openReview()" title="주간 회고와 학습">회고</button>
+        <button class="ghost" onclick="openCapture()" title="텍스트·음성·스크린샷에서 일정 추출">캡처</button>
         <button class="ghost" onclick="openSearch()" title="일정 검색 (/)">검색</button>
         <button class="primary" onclick="openAddModal()">+ 블록</button>
       </div>
@@ -574,6 +576,28 @@
     <div class="modal-f">
       <button class="ghost" onclick="closeModal('overdueModal')">나중에</button>
       <button class="primary" id="overdueApplyBtn" onclick="applyOverdue()">선택대로 정리</button>
+    </div>
+  </div>
+</div>
+
+<div class="overlay" id="captureModal" style="display:none" onclick="closeModalOnOverlay(event)">
+  <div class="modal">
+    <div class="modal-h"><h3>캡처 — 붙여넣기·음성·스크린샷</h3><button class="icon-btn" onclick="closeModal('captureModal')">✕</button></div>
+    <div class="modal-b">
+      <div class="muted">카톡·메일·공지 텍스트를 붙여넣으면 날짜·시간·장소를 기기 안에서 추출합니다. 외부로 전송되지 않아요.</div>
+      <textarea class="fi" id="captureInput" rows="5" placeholder="예: 12월 25일 오후 3시 팀 회식 장소: 강남역&#10;다음 주 화요일쯤 보고서 검토 30분" onpaste="onCapturePaste(event)"></textarea>
+      <div style="display:flex;gap:6px;flex-wrap:wrap">
+        <button class="ghost" onclick="runCaptureExtract()">후보 추출</button>
+        <button class="ghost" id="captureMicBtn" onclick="toggleCaptureMic()">🎙 음성 입력</button>
+        <label class="ghost" style="cursor:pointer;display:inline-flex;align-items:center">🖼 스크린샷<input type="file" accept="image/*" style="display:none" onchange="runCaptureOcr(this.files[0]);this.value=''"></label>
+      </div>
+      <div class="muted" id="captureMicHint"></div>
+      <div class="muted" id="captureOcrStatus"></div>
+      <div id="captureResults"></div>
+    </div>
+    <div class="modal-f">
+      <button class="ghost" onclick="closeModal('captureModal')">취소</button>
+      <button class="primary" id="captureSaveBtn" onclick="saveCaptureCandidates()">선택한 후보 저장</button>
     </div>
   </div>
 </div>
@@ -780,7 +804,7 @@
         <h4>계정</h4>
         <div class="muted" id="authAccountEmail" style="margin-bottom:8px">로그인 정보를 확인하는 중…</div>
         <button class="ghost" id="authLogoutBtn" onclick="signOut()" style="display:none">로그아웃</button>
-        <div class="muted" style="margin-top:8px">빌드 2026-12-22c</div>
+        <div class="muted" style="margin-top:8px">빌드 2026-12-22d</div>
       </div>
       <div class="set-card">
         <h4>Supabase</h4>
@@ -3717,6 +3741,244 @@ async function editCurrentEvent(){
   document.getElementById('addModal').style.display='flex';
 }
 
+// ─── AI 캡처 추출 (순수 로직, tests/capture.test.js가 검증) ─────────────────
+// 외부 LLM 전송 없이 기기 안에서 규칙 기반으로 날짜·시간·장소·제목을 뽑는다.
+function capFmtDate(d) { return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`; }
+function capAddDays(ds, n) { const d = new Date(ds + 'T00:00:00'); d.setDate(d.getDate() + n); return capFmtDate(d); }
+function capWeekdayDate(todayDs, dow, weekOffset) {
+  const today = new Date(todayDs + 'T00:00:00');
+  const mondayOffset = (today.getDay() + 6) % 7; // 월요일 기준
+  const monday = capAddDays(todayDs, -mondayOffset + weekOffset * 7);
+  return capAddDays(monday, (dow + 6) % 7);
+}
+function capParseLine(line, todayDs) {
+  let rest = ' ' + line.trim() + ' ';
+  let date = null, endDate = null, time = null, endTime = null, location = null, estimatedMinutes = null;
+  const ambiguous = /(쯤|정도|아마|가능하면|언젠가|조만간)/.test(line);
+  const strip = (re) => { const m = rest.match(re); if (m) rest = rest.replace(m[0], ' '); return m; };
+  // 장소: "장소: 강남역" / "@강남역" / "장소 강남역"
+  let m = strip(/장소\s*[:：]?\s*([^\s,·|/]+(?:\s[^\s,·|/]+)?)/) || strip(/@\s*([^\s,·|/]+)/);
+  if (m) location = m[1].trim();
+  // ISO 날짜
+  m = strip(/(20\d{2})-(\d{1,2})-(\d{1,2})/);
+  if (m) date = `${m[1]}-${String(+m[2]).padStart(2,'0')}-${String(+m[3]).padStart(2,'0')}`;
+  // 기간 12월 1일 ~ 13일 / 12/1~12/13
+  if (!date) {
+    m = strip(/(\d{1,2})\s*월\s*(\d{1,2})\s*일?\s*[~∼〜\-–]\s*(?:(\d{1,2})\s*월\s*)?(\d{1,2})\s*일/)
+      || strip(/(\d{1,2})\/(\d{1,2})\s*[~∼〜\-–]\s*(?:(\d{1,2})\/)?(\d{1,2})(?!\s*[:시분])/);
+    if (m) {
+      const y = +todayDs.slice(0, 4);
+      date = capFmtDate(new Date(y, +m[1] - 1, +m[2]));
+      endDate = capFmtDate(new Date(y, (m[3] ? +m[3] : +m[1]) - 1, +m[4]));
+      if (endDate < date) endDate = capFmtDate(new Date(y + 1, (m[3] ? +m[3] : +m[1]) - 1, +m[4]));
+      if (date < capAddDays(todayDs, -30)) { date = capAddDays(date, 365); endDate = capAddDays(endDate, 365); }
+    }
+  }
+  // 단일 날짜 12월 25일 / 12/25
+  if (!date) {
+    m = strip(/(\d{1,2})\s*월\s*(\d{1,2})\s*일/) || strip(/(?<![\d:])(\d{1,2})\/(\d{1,2})(?![\d:]|\s*[시분])/);
+    if (m && +m[1] >= 1 && +m[1] <= 12 && +m[2] >= 1 && +m[2] <= 31) {
+      const y = +todayDs.slice(0, 4);
+      date = capFmtDate(new Date(y, +m[1] - 1, +m[2]));
+      if (date < capAddDays(todayDs, -30)) date = capFmtDate(new Date(y + 1, +m[1] - 1, +m[2]));
+    }
+  }
+  // 상대 날짜
+  if (!date) {
+    const dowMap = { 월:1, 화:2, 수:3, 목:4, 금:5, 토:6, 일:0 };
+    m = strip(/(다음|이번|담)\s*주\s*(월|화|수|목|금|토|일)요일/);
+    if (m) date = capWeekdayDate(todayDs, dowMap[m[2]], m[1] === '이번' ? 0 : 1);
+    else if ((m = strip(/다음\s*주/))) { date = capWeekdayDate(todayDs, 0, 1); } // 다음 주 일요일을 마감으로
+    else if ((m = strip(/(월|화|수|목|금|토|일)요일/))) {
+      date = capWeekdayDate(todayDs, dowMap[m[1]], 0);
+      if (date <= todayDs) date = capAddDays(date, 7);
+    }
+    else if (strip(/오늘/)) date = todayDs;
+    else if (strip(/내일/)) date = capAddDays(todayDs, 1);
+    else if (strip(/모레/)) date = capAddDays(todayDs, 2);
+  } else {
+    strip(/(다음|이번|담)\s*주\s*(월|화|수|목|금|토|일)요일|오늘|내일|모레/);
+  }
+  // 시간 범위 15:00~16:00 / 오후 3시~4시
+  const toTime = (ampm, h, min) => {
+    h = +h; min = min === '반' ? 30 : +(min || 0);
+    if (ampm === '오후' && h < 12) h += 12;
+    if (ampm === '오전' && h === 12) h = 0;
+    return h <= 23 && min <= 59 ? `${String(h).padStart(2,'0')}:${String(min).padStart(2,'0')}` : null;
+  };
+  m = strip(/(오전|오후)?\s*(\d{1,2}):(\d{2})\s*[~∼〜\-–]\s*(오전|오후)?\s*(\d{1,2}):(\d{2})/);
+  if (m) { time = toTime(m[1], m[2], m[3]); endTime = toTime(m[4] || m[1], m[5], m[6]); }
+  if (!time) {
+    m = strip(/(오전|오후)\s*(\d{1,2})\s*시\s*(반|(\d{1,2})\s*분)?\s*[~∼〜\-–]\s*(오전|오후)?\s*(\d{1,2})\s*시\s*(반|(\d{1,2})\s*분)?/);
+    if (m) { time = toTime(m[1], m[2], m[3] === '반' ? '반' : m[4]); endTime = toTime(m[5] || m[1], m[6], m[7] === '반' ? '반' : m[8]); }
+  }
+  if (!time) {
+    m = strip(/(오전|오후)\s*(\d{1,2})\s*시\s*(반|(\d{1,2})\s*분)?/);
+    if (m) time = toTime(m[1], m[2], m[3] === '반' ? '반' : m[4]);
+  }
+  // 소요 시간 "1시간"을 맨시각 "1시"로 오인하지 않게 먼저 뽑는다
+  m = strip(/(\d+)\s*시간(?:\s*(\d+)\s*분)?/);
+  if (m) estimatedMinutes = +m[1] * 60 + +(m[2] || 0);
+  if (!time) {
+    m = strip(/(?<![\d:])(\d{1,2}):(\d{2})(?!\d)/);
+    if (m) time = toTime(null, m[1], m[2]);
+  }
+  if (!time) {
+    m = strip(/(?<![\d])(\d{1,2})\s*시\s*(반|(\d{1,2})\s*분)?/);
+    if (m && +m[1] <= 23) time = toTime(+m[1] >= 1 && +m[1] <= 7 ? '오후' : null, m[1], m[2] === '반' ? '반' : m[3]); // 맨 "3시"는 오후로 본다
+  }
+  if (!estimatedMinutes && (m = strip(/(?<![\d시])(\d+)\s*분(?![\d])/))) estimatedMinutes = +m[1];
+  if (time && !endTime && estimatedMinutes) {
+    const [h, mi] = time.split(':').map(Number);
+    const tot = h * 60 + mi + estimatedMinutes;
+    if (tot < 24 * 60) endTime = `${String(Math.floor(tot/60)).padStart(2,'0')}:${String(tot%60).padStart(2,'0')}`;
+  }
+  // 제목 정리
+  let title = rest
+    .replace(/\[[^\]]*\]/g, ' ')
+    .replace(/(쯤|정도|아마|가능하면|언젠가|조만간)/g, ' ')
+    .replace(/(입니다|해요|하세요|바랍니다|부탁드립니다|예정입니다|있습니다)[.!]?/g, ' ')
+    .replace(/^[\s\-·•*▶▸:：,]+|[\s\-·•*▶▸:：,]+$/g, '')
+    .replace(/\s+/g, ' ').trim();
+  title = title.replace(/^(에|에서|으로|로|까지|부터)\s+/, '').replace(/\s+(에|에서)$/, '').trim();
+  if (!title) title = '새 일정';
+  const kind = (date && !ambiguous) ? 'event' : 'inbox';
+  return { kind, title, date, endDate, time, endTime, location, estimatedMinutes,
+    deadline: kind === 'inbox' ? date : null, ambiguous, source: line.trim() };
+}
+function extractCaptureCandidates(text, todayDs) {
+  const lines = String(text || '').split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+  const out = [];
+  for (const line of lines) {
+    const c = capParseLine(line, todayDs);
+    const hasSignal = c.date || c.time || c.location || c.estimatedMinutes;
+    if (!hasSignal && out.length && line.length <= 40 && !/[.!?]$/.test(line)) {
+      // 날짜 없는 짧은 줄은 앞 후보의 장소/제목 보완으로 본다
+      const prev = out[out.length - 1];
+      if (!prev.location && /(역|센터|회의실|사무실|카페|식당|홀|관|층)$/.test(line)) prev.location = line;
+      else if (prev.title === '새 일정') prev.title = line;
+      continue;
+    }
+    out.push(c);
+  }
+  return out;
+}
+// ─── AI 캡처 UI ──────────────────────────────────────────────────────────────
+let captureCandidates = [];
+let captureRecognition = null;
+function openCapture() {
+  document.getElementById('captureModal').style.display = 'flex';
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  document.getElementById('captureMicBtn').style.display = SR ? '' : 'none';
+  document.getElementById('captureMicHint').textContent = SR ? '' : '음성 입력은 이 브라우저에서 지원되지 않습니다. Chrome/Edge에서 사용할 수 있어요.';
+  document.getElementById('captureInput').focus();
+}
+function runCaptureExtract() {
+  const text = document.getElementById('captureInput').value;
+  captureCandidates = extractCaptureCandidates(text, today());
+  renderCaptureCandidates();
+}
+function renderCaptureCandidates() {
+  const box = document.getElementById('captureResults');
+  if (!captureCandidates.length) { box.innerHTML = '<div class="empty">추출된 후보가 없습니다. 날짜나 시간이 있는 문장을 넣어 보세요.</div>'; return; }
+  box.innerHTML = captureCandidates.map((c, i) => {
+    const when = c.kind === 'event'
+      ? `${c.date}${c.endDate ? ' ~ ' + c.endDate : ''} ${c.time ? c.time + (c.endTime ? '–' + c.endTime : '') : '종일'}`
+      : `Inbox${c.deadline ? ' · 마감 ' + c.deadline : ''}${c.estimatedMinutes ? ' · ' + c.estimatedMinutes + '분' : ''}`;
+    return `<div class="capture-card">
+      <label style="display:flex;gap:8px;align-items:flex-start">
+        <input type="checkbox" id="capCheck${i}" checked style="margin-top:4px">
+        <span style="flex:1">
+          <input class="fi" id="capTitle${i}" value="${escapeHtml(c.title)}">
+          <span class="muted">${c.kind === 'event' ? '일정' : '할 일'} · ${escapeHtml(when)}${c.location ? ' · ' + escapeHtml(c.location) : ''}</span>
+        </span>
+      </label>
+    </div>`;
+  }).join('');
+}
+async function saveCaptureCandidates() {
+  const btn = document.getElementById('captureSaveBtn');
+  btn.disabled = true;
+  let savedEvents = 0, savedTasks = 0;
+  try {
+    for (let i = 0; i < captureCandidates.length; i++) {
+      if (!document.getElementById('capCheck' + i)?.checked) continue;
+      const c = captureCandidates[i];
+      const title = document.getElementById('capTitle' + i).value.trim() || c.title;
+      if (c.kind === 'event') {
+        await apiCreate({ id: uid(), title, date: c.date, endDate: c.endDate || null,
+          time: c.time, endTime: c.endTime, location: c.location, note: null,
+          priority: classifyPriority(title), spaceId: activeSpaceId || selectedSpaceId,
+          recurrence: null, reminderMinutes: [0, 10], completed: false });
+        savedEvents++;
+      } else {
+        inbox.unshift({ id: uid(), title, spaceId: activeSpaceId || selectedSpaceId,
+          completed: false, createdAt: Date.now(),
+          estimatedMinutes: c.estimatedMinutes || null, deadline: c.deadline || null,
+          note: c.location ? '장소: ' + c.location : null });
+        savedTasks++;
+      }
+    }
+    if (savedTasks) await persistInboxNow();
+    closeModal('captureModal');
+    document.getElementById('captureInput').value = '';
+    captureCandidates = [];
+    renderAll();
+    showToast(`일정 ${savedEvents}개, Inbox ${savedTasks}개를 저장했습니다`);
+  } catch (e) {
+    showToast('캡처 저장 실패: ' + e.message, 8000);
+  } finally { btn.disabled = false; }
+}
+function toggleCaptureMic() {
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SR) { showToast('이 브라우저는 음성 입력을 지원하지 않습니다'); return; }
+  if (captureRecognition) { captureRecognition.stop(); return; }
+  const rec = new SR();
+  captureRecognition = rec;
+  rec.lang = 'ko-KR';
+  rec.interimResults = false;
+  const btn = document.getElementById('captureMicBtn');
+  btn.textContent = '■ 듣는 중… (눌러서 중지)';
+  rec.onresult = (e) => {
+    const text = [...e.results].map(r => r[0].transcript).join(' ');
+    const input = document.getElementById('captureInput');
+    input.value = (input.value ? input.value + '\n' : '') + text;
+    runCaptureExtract();
+  };
+  rec.onerror = (e) => showToast('음성 인식 실패: ' + e.error, 5000);
+  rec.onend = () => { captureRecognition = null; btn.textContent = '🎙 음성 입력'; };
+  rec.start();
+}
+async function runCaptureOcr(file) {
+  if (!file) return;
+  const status = document.getElementById('captureOcrStatus');
+  status.textContent = 'OCR 준비 중… (이미지는 기기 안에서만 처리됩니다)';
+  try {
+    if (!window.Tesseract) {
+      await new Promise((resolve, reject) => {
+        const s = document.createElement('script');
+        s.src = 'https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js';
+        s.onload = resolve; s.onerror = () => reject(new Error('OCR 라이브러리를 불러오지 못했습니다'));
+        document.head.appendChild(s);
+      });
+    }
+    status.textContent = '이미지에서 글자를 읽는 중…';
+    const { data } = await window.Tesseract.recognize(file, 'kor+eng');
+    const text = (data.text || '').trim();
+    if (!text) { status.textContent = '이미지에서 글자를 찾지 못했습니다.'; return; }
+    const input = document.getElementById('captureInput');
+    input.value = (input.value ? input.value + '\n' : '') + text;
+    status.textContent = 'OCR 완료. 후보를 확인해 주세요.';
+    runCaptureExtract();
+  } catch (e) {
+    status.textContent = 'OCR 실패: ' + e.message + ' 네트워크를 확인하거나 텍스트를 직접 붙여넣어 주세요.';
+  }
+}
+function onCapturePaste(e) {
+  const item = [...(e.clipboardData?.items || [])].find(i => i.type.startsWith('image/'));
+  if (item) { e.preventDefault(); runCaptureOcr(item.getAsFile()); }
+}
+
 // ─── 검색 ───────────────────────────────────────────────────────────────────
 function eventMatchesQuery(e, q) {
   const needle = String(q || '').trim().toLowerCase();
@@ -4048,7 +4310,7 @@ function startAlarmChecker(){ requestNotifPermission(); checkUpcomingEvents(); i
 document.addEventListener('keydown', e => {
   if (!authSession) return; // 로그인 게이트에서는 단축키 비활성
   const typing = e.target.matches('input,textarea');
-  if (e.key==='Escape') { ['addModal','detailModal','settingsModal','searchModal','scopeModal','filterPop','reviewModal','planModal','overdueModal'].forEach(id => { const el=document.getElementById(id); if (el) el.style.display = id==='filterPop'?'none':'none'; }); if (scopeResolve) closeScopeModal(null); if (typing) e.target.blur(); return; }
+  if (e.key==='Escape') { ['addModal','detailModal','settingsModal','searchModal','scopeModal','filterPop','reviewModal','planModal','overdueModal','captureModal'].forEach(id => { const el=document.getElementById(id); if (el) el.style.display = id==='filterPop'?'none':'none'; }); if (scopeResolve) closeScopeModal(null); if (typing) e.target.blur(); return; }
   if (typing) return;
   if (e.key==='/') { openSearch(); e.preventDefault(); }
   if (e.key==='c' || e.key==='C') { setPanel('inbox'); document.getElementById('captureInput').focus(); e.preventDefault(); }
