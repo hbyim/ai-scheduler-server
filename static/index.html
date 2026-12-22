@@ -539,6 +539,7 @@
           </div>
         </div>
         <button class="ghost" onclick="openReview()" title="주간 회고와 학습">회고</button>
+        <button class="ghost" onclick="openExtras()" title="빈 시간 공유·템플릿·목표">확장</button>
         <button class="ghost" onclick="openCapture()" title="텍스트·음성·스크린샷에서 일정 추출">캡처</button>
         <button class="ghost" onclick="openSearch()" title="일정 검색 (/)">검색</button>
         <button class="primary" onclick="openAddModal()">+ 블록</button>
@@ -701,6 +702,14 @@
   </div>
 </div>
 
+<div class="overlay" id="extrasModal" style="display:none" onclick="closeModalOnOverlay(event)">
+  <div class="modal">
+    <div class="modal-h"><h3>확장 — 빈 시간 공유·템플릿·목표</h3><button class="icon-btn" onclick="closeModal('extrasModal')">✕</button></div>
+    <div class="modal-b" id="extrasBody" style="display:flex;flex-direction:column;gap:18px"></div>
+    <div class="modal-f"><button class="primary" onclick="closeModal('extrasModal')">닫기</button></div>
+  </div>
+</div>
+
 <div class="overlay" id="detailModal" style="display:none" onclick="closeModalOnOverlay(event)">
   <div class="modal" id="detailModalBox">
     <div class="modal-h"><h3 id="detailTitle"></h3><button class="icon-btn" onclick="closeModal('detailModal')">✕</button></div>
@@ -804,7 +813,7 @@
         <h4>계정</h4>
         <div class="muted" id="authAccountEmail" style="margin-bottom:8px">로그인 정보를 확인하는 중…</div>
         <button class="ghost" id="authLogoutBtn" onclick="signOut()" style="display:none">로그아웃</button>
-        <div class="muted" style="margin-top:8px">빌드 2026-12-22d</div>
+        <div class="muted" style="margin-top:8px">빌드 2026-12-22e</div>
       </div>
       <div class="set-card">
         <h4>Supabase</h4>
@@ -2788,8 +2797,10 @@ function renderPanel() {
     zero.style.display = '';
     const hol = holidayName(ds), lun = lunarLabel(ds);
     zero.innerHTML = ((hol || lun) ? `<div class="muted" style="margin-bottom:6px">${hol ? `<span style="color:#c0392b;font-weight:700">${escapeHtml(hol)}</span>` : ''}${hol && lun ? ' · ' : ''}${lun ? escapeHtml(lun) : ''}</div>` : '')
+      + `<div id="weatherBox" class="muted"></div>`
       + `<div class="zero-row"><div><div class="muted">Today Zero</div><div class="zero-num">${done}/${todayEv.length}</div></div><div class="muted">${pct}% 완료</div></div><div class="bar"><i style="width:${pct}%"></i></div>`
       + overloadWarnHtml(ds);
+    loadWeather();
     const openInbox = inbox.filter(i => !i.completed && (!activeSpaceId || i.spaceId===activeSpaceId));
     list.innerHTML = todayEv.map(taskHtml).join('') + (openInbox.length ? `<div class="muted" style="padding:8px 4px">아직 시간이 없는 일</div>${openInbox.map(inboxHtml).join('')}` : '') + (!todayEv.length && !openInbox.length ? '<div class="empty">오늘 남은 일이 없습니다. 하루를 비워 두었습니다.</div>' : '');
     return;
@@ -3604,6 +3615,7 @@ function showDetail(id){
   if (e.reminderMinutes?.length) body+=`<div class="detail-row"><div>⏰</div><div><div class="muted">알림</div>${escapeHtml(reminderLabel(e.reminderMinutes))}</div></div>`;
   if (e.location) body+=`<div class="detail-row"><div>🔗</div><div><div class="muted">장소 / 링크</div>${escapeHtml(e.location)}</div></div>`;
   if (e.note) body+=`<div class="detail-row"><div>📝</div><div><div class="muted">노트</div>${escapeHtml(e.note)}</div></div>`;
+  if (e.location && e.time) body+=`<div class="detail-row"><div>🚗</div><div><div class="muted">이동 시간 추가</div><div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:4px"><button class="ghost" onclick="addTravelBlock('before',30)">앞 30분</button><button class="ghost" onclick="addTravelBlock('before',60)">앞 1시간</button><button class="ghost" onclick="addTravelBlock('after',30)">뒤 30분</button><button class="ghost" onclick="addTravelBlock('after',60)">뒤 1시간</button></div></div></div>`;
   document.getElementById('detailBody').innerHTML=body;
   document.getElementById('detailModal').style.display='flex';
 }
@@ -4310,7 +4322,7 @@ function startAlarmChecker(){ requestNotifPermission(); checkUpcomingEvents(); i
 document.addEventListener('keydown', e => {
   if (!authSession) return; // 로그인 게이트에서는 단축키 비활성
   const typing = e.target.matches('input,textarea');
-  if (e.key==='Escape') { ['addModal','detailModal','settingsModal','searchModal','scopeModal','filterPop','reviewModal','planModal','overdueModal','captureModal'].forEach(id => { const el=document.getElementById(id); if (el) el.style.display = id==='filterPop'?'none':'none'; }); if (scopeResolve) closeScopeModal(null); if (typing) e.target.blur(); return; }
+  if (e.key==='Escape') { ['addModal','detailModal','settingsModal','searchModal','scopeModal','filterPop','reviewModal','planModal','overdueModal','captureModal','extrasModal'].forEach(id => { const el=document.getElementById(id); if (el) el.style.display = id==='filterPop'?'none':'none'; }); if (scopeResolve) closeScopeModal(null); if (typing) e.target.blur(); return; }
   if (typing) return;
   if (e.key==='/') { openSearch(); e.preventDefault(); }
   if (e.key==='c' || e.key==='C') { setPanel('inbox'); document.getElementById('captureInput').focus(); e.preventDefault(); }
@@ -4326,6 +4338,286 @@ document.addEventListener('click', e => {
   const pop=document.getElementById('filterPop');
   if (pop && !e.target.closest('.filter-menu')) pop.style.display='none';
 });
+
+
+// ─── Phase 6 확장 순수 로직 (tests/extras.test.js가 검증) ──────────────────
+function extToMin(t) {
+  if (typeof t === 'number') return t;
+  const m = /^(\d{1,2}):(\d{2})/.exec(String(t || ''));
+  return m ? Number(m[1]) * 60 + Number(m[2]) : null;
+}
+function extToTime(min) {
+  min = Math.max(0, Math.min(24 * 60, Math.round(min)));
+  return String(Math.floor(min / 60)).padStart(2, '0') + ':' + String(min % 60).padStart(2, '0');
+}
+function extShiftDate(ds, n) {
+  const d = new Date(ds + 'T00:00:00');
+  d.setDate(d.getDate() + n);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+// 하루 빈 시간 구간 목록. events: {date,endDate,time,endTime,allDay}
+function freeSlotsForDay(dateStr, events, windowStart, windowEnd, minMinutes) {
+  const ws = extToMin(windowStart) ?? 9 * 60;
+  const we = extToMin(windowEnd) ?? 22 * 60;
+  const min = minMinutes || 30;
+  const busy = [];
+  (events || []).forEach(e => {
+    if (!e || e.allDay || !e.time) return;
+    const endDs = e.endDate && e.endDate > e.date ? e.endDate : e.date;
+    if (dateStr < e.date || dateStr > endDs) return;
+    let s = extToMin(e.time), en = extToMin(e.endTime);
+    if (s == null) return;
+    if (en == null || en <= s) en = s + 60;
+    if (dateStr > e.date) s = ws;
+    if (dateStr < endDs) en = we;
+    busy.push([Math.max(ws, s), Math.min(we, en)]);
+  });
+  busy.sort((a, b) => a[0] - b[0]);
+  const merged = [];
+  busy.forEach(([s, en]) => {
+    if (en <= s) return;
+    const last = merged[merged.length - 1];
+    if (last && s <= last[1]) last[1] = Math.max(last[1], en);
+    else merged.push([s, en]);
+  });
+  const slots = [];
+  let cur = ws;
+  merged.forEach(([s, en]) => {
+    if (s - cur >= min) slots.push({ start: extToTime(cur), end: extToTime(s), minutes: s - cur });
+    cur = Math.max(cur, en);
+  });
+  if (we - cur >= min) slots.push({ start: extToTime(cur), end: extToTime(we), minutes: we - cur });
+  return slots;
+}
+// 이번 주 빈 시간을 상대에게 보낼 텍스트로 만든다.
+function weekFreeText(startDateStr, events, opts) {
+  const o = opts || {};
+  const days = o.days || 7;
+  const dow = ['일', '월', '화', '수', '목', '금', '토'];
+  const lines = ['이번 주 가능한 시간이에요.'];
+  let any = false;
+  for (let i = 0; i < days; i++) {
+    const ds = extShiftDate(startDateStr, i);
+    const slots = freeSlotsForDay(ds, events, o.windowStart || '09:00', o.windowEnd || '22:00', o.minMinutes || 60);
+    if (!slots.length) continue;
+    any = true;
+    const d = new Date(ds + 'T00:00:00');
+    lines.push(`${d.getMonth() + 1}/${d.getDate()}(${dow[d.getDay()]}) ` + slots.map(s => `${s.start}–${s.end}`).join(', '));
+  }
+  if (!any) lines.push('이번 주에는 비어 있는 시간이 없어요.');
+  return lines.join('\n');
+}
+const BUILTIN_TEMPLATES = [
+  { name: '출장 준비', items: [
+    { title: '출장 일정·숙소 확인', estimatedMinutes: 30 },
+    { title: '교통편 예약 확인', estimatedMinutes: 15 },
+    { title: '준비물 챙기기', estimatedMinutes: 30 },
+    { title: '자료·발표 파일 준비', estimatedMinutes: 60 },
+    { title: '부재 중 업무 인수인계', estimatedMinutes: 30 },
+  ] },
+  { name: '시험 주간', items: [
+    { title: '시험 범위 정리', estimatedMinutes: 60 },
+    { title: '핵심 개념 복습', estimatedMinutes: 120 },
+    { title: '기출문제 풀기', estimatedMinutes: 120 },
+    { title: '오답 노트 정리', estimatedMinutes: 60 },
+    { title: '시험 전날 가볍게 훑기', estimatedMinutes: 30 },
+  ] },
+  { name: '주간 정리', items: [
+    { title: '이번 주 완료한 일 돌아보기', estimatedMinutes: 15 },
+    { title: '밀린 메일·메시지 정리', estimatedMinutes: 30 },
+    { title: '다음 주 일정 확인', estimatedMinutes: 15 },
+    { title: 'Inbox 비우기', estimatedMinutes: 15 },
+  ] },
+];
+function templateItems(template) {
+  return (template?.items || []).map(it => ({
+    title: String(it.title || '').trim(),
+    estimatedMinutes: Number(it.estimatedMinutes) || 30,
+  })).filter(it => it.title);
+}
+// 분기 목표를 이번 주 블록으로 쪼갠다. weekStart는 그 주 일요일(YYYY-MM-DD).
+function goalBreakdown(input) {
+  const goal = String(input?.goal || '').trim();
+  const count = Math.max(1, Math.min(14, Math.floor(Number(input?.count)) || 1));
+  const minutes = Math.max(5, Math.floor(Number(input?.minutes)) || 30);
+  if (!goal || !input?.weekStart) return [];
+  const items = [];
+  for (let i = 0; i < count; i++) {
+    const offset = Math.min(6, Math.floor((i * 7) / count) + (count <= 5 ? 1 : 0));
+    items.push({
+      title: count > 1 ? `${goal} (${i + 1}/${count})` : goal,
+      estimatedMinutes: minutes,
+      deadline: extShiftDate(input.weekStart, offset),
+    });
+  }
+  return items;
+}
+// 이동 블록 명세. direction: 'before'|'after'. 자정을 넘으면 null.
+function travelBlockSpec(event, direction, minutes) {
+  if (!event?.time || !event?.date) return null;
+  const start = extToMin(event.time);
+  let end = extToMin(event.endTime);
+  if (end == null || end <= start) end = start + 60;
+  const m = Math.max(5, Math.floor(Number(minutes)) || 30);
+  const s = direction === 'after' ? end : start - m;
+  const en = direction === 'after' ? end + m : start;
+  if (s < 0 || en > 24 * 60) return null;
+  const where = event.location ? ` → ${event.location}` : '';
+  return {
+    title: direction === 'after' ? `이동: ${event.title}에서 복귀` : `이동: ${event.title}${where}`,
+    date: event.date, time: extToTime(s), endTime: extToTime(en),
+  };
+}
+const OUTDOOR_KEYWORDS = ['산책', '러닝', '달리기', '골프', '등산', '야외', '축구', '테니스', '자전거', '캠핑', '피크닉', '조깅'];
+function weatherKind(code) {
+  if ([71, 73, 75, 77, 85, 86].includes(code)) return 'snow';
+  if ([51, 53, 55, 56, 57, 61, 63, 65, 66, 67, 80, 81, 82, 95, 96, 99].includes(code)) return 'rain';
+  if ([1, 2, 3, 45, 48].includes(code)) return 'cloudy';
+  return 'clear';
+}
+function weatherLabel(code) {
+  return { clear: '맑음', cloudy: '흐림', rain: '비', snow: '눈' }[weatherKind(code)];
+}
+// 비/눈 예보 + 야외 일정이 있으면 실내 대안 제안 문구를 만든다.
+function weatherAdvice(code, titles) {
+  const kind = weatherKind(code);
+  if (kind !== 'rain' && kind !== 'snow') return '';
+  const outdoor = (titles || []).filter(t => OUTDOOR_KEYWORDS.some(k => String(t).includes(k)));
+  if (!outdoor.length) return '';
+  const what = kind === 'snow' ? '눈' : '비';
+  return `${what} 예보가 있어요. 「${outdoor[0]}」은 실내 대안(실내 운동·카페·집에서 하기)을 준비해 보세요.`;
+}
+// ─── Phase 6 확장 UI ────────────────────────────────────────────────────────
+let weatherCache = null;
+async function loadWeather() {
+  const box = document.getElementById('weatherBox');
+  if (!box) return;
+  if (weatherCache && Date.now() - weatherCache.at < 30 * 60 * 1000) { box.innerHTML = weatherCache.html; return; }
+  let lat = 37.5665, lon = 126.9780, place = '서울';
+  try {
+    const pos = await new Promise((resolve, reject) => {
+      if (!navigator.geolocation) return reject(new Error('no geo'));
+      navigator.geolocation.getCurrentPosition(resolve, reject, { timeout: 3000, maximumAge: 3600000 });
+    });
+    lat = pos.coords.latitude; lon = pos.coords.longitude; place = '현재 위치';
+  } catch {}
+  try {
+    const url = `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}&daily=weathercode,temperature_2m_max,temperature_2m_min,precipitation_probability_max&timezone=Asia%2FSeoul&forecast_days=2`;
+    const res = await fetch(url);
+    if (!res.ok) throw new Error('weather ' + res.status);
+    const data = await res.json();
+    const d = data.daily || {};
+    const part = (i, label) => {
+      if (d.weathercode?.[i] == null) return '';
+      const rain = d.precipitation_probability_max?.[i];
+      return `${label} ${weatherLabel(d.weathercode[i])} ${Math.round(d.temperature_2m_min[i])}–${Math.round(d.temperature_2m_max[i])}°C${rain != null ? ` · 강수 ${rain}%` : ''}`;
+    };
+    const ds = today(), tmr = shiftDateStr(ds, 1);
+    const titlesOn = (date) => allEvents().filter(e => showsOn(e, date)).map(e => e.title);
+    const advice = weatherAdvice(d.weathercode?.[0], titlesOn(ds)) || weatherAdvice(d.weathercode?.[1], titlesOn(tmr));
+    const html = `<div style="margin-bottom:6px">🌤️ ${place} · ${[part(0, '오늘'), part(1, '내일')].filter(Boolean).join(' · ')}${advice ? `<br><span style="color:#b4564a">${escapeHtml(advice)}</span>` : ''}</div>`;
+    weatherCache = { at: Date.now(), html };
+    const box2 = document.getElementById('weatherBox');
+    if (box2) box2.innerHTML = html;
+  } catch { /* 실패 시 조용히 숨김 */ }
+}
+async function addTravelBlock(direction, minutes) {
+  const e = allEvents().find(ev => ev.id === currentEventId);
+  if (!e) return;
+  const spec = travelBlockSpec(e, direction, minutes);
+  if (!spec) { showToast('이동 블록이 자정을 넘어 만들 수 없습니다'); return; }
+  try {
+    await apiCreate({
+      id: uid(), ...spec, endDate: null, location: e.location || null,
+      note: `「${e.title}」 이동`, priority: 'mid', spaceId: e.spaceId || selectedSpaceId,
+      completed: false, recurrence: null,
+      reminderMinutes: direction === 'before' ? [10, 0] : [0],
+    });
+    closeModal('detailModal'); renderAll();
+    showToast(`이동 블록을 만들었습니다 (${spec.time}–${spec.endTime})`);
+  } catch (err) { showToast('이동 블록 저장 실패: ' + err.message, 8000); }
+}
+function loadCustomTemplates() {
+  try { return JSON.parse(localStorage.getItem('extrasTemplatesV1') || '[]'); } catch { return []; }
+}
+function openExtras() {
+  const body = document.getElementById('extrasBody');
+  const custom = loadCustomTemplates();
+  const tplBtn = (t, idx, isCustom) => `<div class="plan-row"><div style="flex:1"><div>${escapeHtml(t.name)}</div><div class="muted">${templateItems(t).map(i => escapeHtml(i.title)).join(' · ')}</div></div><button class="ghost" onclick="applyTemplate(${isCustom ? 'true' : 'false'},${idx})">Inbox에 추가</button></div>`;
+  body.innerHTML = `
+    <div><div style="font-weight:700;margin-bottom:6px">빈 시간 공유</div>
+      <textarea class="fi" id="freeTimeText" rows="5" readonly></textarea>
+      <button class="primary" style="margin-top:6px" onclick="copyFreeTime()">클립보드에 복사</button></div>
+    <div><div style="font-weight:700;margin-bottom:6px">템플릿</div>
+      ${BUILTIN_TEMPLATES.map((t, i) => tplBtn(t, i, false)).join('')}
+      ${custom.map((t, i) => tplBtn(t, i, true)).join('')}
+      <div class="muted" style="margin-top:8px">내 템플릿 저장 — 한 줄에 하나씩, "제목|분" 형식</div>
+      <input class="fi" id="tplName" placeholder="템플릿 이름" style="margin:6px 0">
+      <textarea class="fi" id="tplItems" rows="3" placeholder="자료 준비|60&#10;메일 보내기|15"></textarea>
+      <button class="ghost" style="margin-top:6px" onclick="saveCustomTemplate()">템플릿 저장</button></div>
+    <div><div style="font-weight:700;margin-bottom:6px">목표 연결</div>
+      <div class="muted">분기 목표를 이번 주 블록으로 쪼개 Inbox에 넣습니다.</div>
+      <input class="fi" id="goalTitle" placeholder="목표 (예: 영어 회화 연습)" style="margin:6px 0">
+      <div style="display:flex;gap:6px;align-items:center">주당 <input class="fi" id="goalCount" type="number" min="1" max="14" value="3" style="width:70px">회 ·
+      회당 <input class="fi" id="goalMinutes" type="number" min="5" step="5" value="30" style="width:80px">분
+      <button class="primary" onclick="createGoalBlocks()">이번 주 블록 만들기</button></div></div>`;
+  document.getElementById('freeTimeText').value = weekFreeText(today(), allEvents(), {});
+  document.getElementById('extrasModal').style.display = 'flex';
+}
+async function copyFreeTime() {
+  const ta = document.getElementById('freeTimeText');
+  try {
+    await navigator.clipboard.writeText(ta.value);
+    showToast('빈 시간을 복사했습니다. 상대에게 붙여넣어 보내세요');
+  } catch {
+    ta.select(); document.execCommand('copy');
+    showToast('빈 시간을 복사했습니다');
+  }
+}
+function addInboxItems(items) {
+  items.slice().reverse().forEach(it => inbox.unshift({
+    id: uid(), title: it.title, spaceId: activeSpaceId || selectedSpaceId,
+    completed: false, createdAt: Date.now(),
+    estimatedMinutes: it.estimatedMinutes || null, deadline: it.deadline || null,
+  }));
+  persistInboxNow(); renderAll();
+}
+function applyTemplate(isCustom, idx) {
+  const t = isCustom ? loadCustomTemplates()[idx] : BUILTIN_TEMPLATES[idx];
+  const items = templateItems(t);
+  if (!items.length) return;
+  addInboxItems(items);
+  closeModal('extrasModal');
+  showToast(`「${t.name}」 ${items.length}개를 Inbox에 추가했습니다`);
+}
+function saveCustomTemplate() {
+  const name = document.getElementById('tplName').value.trim();
+  const lines = document.getElementById('tplItems').value.split('\n').map(s => s.trim()).filter(Boolean);
+  if (!name || !lines.length) { showToast('템플릿 이름과 항목을 입력해 주세요'); return; }
+  const items = lines.map(line => {
+    const [title, min] = line.split('|').map(s => s.trim());
+    return { title, estimatedMinutes: Number(min) || 30 };
+  });
+  const custom = loadCustomTemplates();
+  custom.push({ name, items });
+  localStorage.setItem('extrasTemplatesV1', JSON.stringify(custom));
+  openExtras();
+  showToast(`템플릿 「${name}」을 저장했습니다`);
+}
+function createGoalBlocks() {
+  const goal = document.getElementById('goalTitle').value.trim();
+  if (!goal) { showToast('목표를 입력해 주세요'); return; }
+  const items = goalBreakdown({
+    goal,
+    count: document.getElementById('goalCount').value,
+    minutes: document.getElementById('goalMinutes').value,
+    weekStart: fmtDate(getWeekStart(new Date())),
+  });
+  addInboxItems(items);
+  closeModal('extrasModal');
+  showToast(`「${goal}」 이번 주 블록 ${items.length}개를 Inbox에 만들었습니다`);
+}
+
 
 loadLocalState();
 renderSpaces();

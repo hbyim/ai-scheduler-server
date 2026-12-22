@@ -1,5 +1,5 @@
 // AI 일정관리 Service Worker
-const CACHE_NAME = 'ai-scheduler-v24';
+const CACHE_NAME = 'ai-scheduler-v25';
 const APP_ASSETS = ['/', '/manifest.json', '/icon-192.png', '/icon-512.png'];
 
 self.addEventListener('install', event => {
