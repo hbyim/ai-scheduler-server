@@ -306,6 +306,10 @@
   .alarm-h { background: var(--today); color: #fff; padding: 16px 18px; }
   .alarm-b { padding: 16px 18px; }
   .alarm-f { padding: 12px 18px; display: flex; justify-content: flex-end; gap: 8px; border-top: 1px solid var(--border); }
+  .inbox-opts { display:flex; gap:6px; margin-top:6px; align-items:center; flex-wrap:wrap; }
+  .inbox-opts select, .inbox-opts input { font-size:11px; padding:3px 6px; border:1px solid var(--border); border-radius:6px; background:var(--surface); color:var(--text); }
+  .plan-row { display:flex; gap:10px; align-items:flex-start; border:1px solid var(--border); border-radius:10px; padding:10px 12px; }
+  .plan-row .plan-time { font-weight:700; font-size:13px; white-space:nowrap; }
   .kbd { font-size: 10px; border: 1px solid var(--border); border-radius: 4px; padding: 0 4px; color: var(--muted); }
 
   .time-fields-disabled { opacity: .4; pointer-events: none; }
@@ -491,6 +495,7 @@
       <input id="captureInput" placeholder="할 일을 바로 담기…  Enter" onkeydown="onCaptureKey(event)">
       <div class="capture-hint">C 키로 빠르게 캡처 · 캘린더로 끌어다 시간을 붙이세요</div>
     </div>
+    <div id="planBtnWrap" style="padding:0 12px 10px"><button class="primary" style="width:100%" onclick="openPlanPreview()">오늘 배치해줘</button></div>
     <div class="today-zero" id="todayZero" style="display:none"></div>
     <div class="item-list" id="itemList"></div>
   </aside>
@@ -525,6 +530,17 @@
     </header>
     <div class="cal-wrap" id="calendarView"></div>
   </main>
+</div>
+
+<div class="overlay" id="planModal" style="display:none" onclick="closeModalOnOverlay(event)">
+  <div class="modal">
+    <div class="modal-h"><h3>오늘 자동 배치 제안</h3><button class="icon-btn" onclick="closeModal('planModal')">✕</button></div>
+    <div class="modal-b" id="planBody"></div>
+    <div class="modal-f">
+      <button class="ghost" onclick="closeModal('planModal')">취소</button>
+      <button class="primary" id="planApproveBtn" onclick="approvePlan()">선택한 항목 배치</button>
+    </div>
+  </div>
 </div>
 
 <div class="overlay" id="searchModal" style="display:none" onclick="closeModalOnOverlay(event)">
@@ -709,10 +725,27 @@
         <div class="muted" id="apiTokenStatus" style="margin-top:8px"></div>
       </div>
       <div class="set-card">
+        <h4>자동 배치</h4>
+        <div class="muted" style="margin-bottom:8px">Inbox 할 일을 오늘 빈 시간에 배치할 때 쓰는 규칙입니다. 이 기기에만 저장됩니다.</div>
+        <div class="row" style="margin-bottom:6px">
+          <label class="muted">업무 시작 <input class="fi" type="time" id="schedWorkStart" value="09:00"></label>
+          <label class="muted">업무 종료 <input class="fi" type="time" id="schedWorkEnd" value="18:00"></label>
+        </div>
+        <div class="row" style="margin-bottom:6px">
+          <label class="muted">개인 시작 <input class="fi" type="time" id="schedPersonalStart" value="18:00"></label>
+          <label class="muted">개인 종료 <input class="fi" type="time" id="schedPersonalEnd" value="22:00"></label>
+        </div>
+        <div class="row" style="margin-bottom:8px">
+          <label class="muted">버퍼(분) <input class="fi" type="number" id="schedBuffer" min="0" max="60" value="10"></label>
+          <label class="muted">빈 시간 채움 상한(%) <input class="fi" type="number" id="schedFill" min="10" max="100" value="70"></label>
+        </div>
+        <button class="ghost" onclick="saveSchedRules()">배치 규칙 저장</button>
+      </div>
+      <div class="set-card">
         <h4>계정</h4>
         <div class="muted" id="authAccountEmail" style="margin-bottom:8px">로그인 정보를 확인하는 중…</div>
         <button class="ghost" id="authLogoutBtn" onclick="signOut()" style="display:none">로그아웃</button>
-        <div class="muted" style="margin-top:8px">빌드 2026-12-21f</div>
+        <div class="muted" style="margin-top:8px">빌드 2026-12-22a</div>
       </div>
       <div class="set-card">
         <h4>Supabase</h4>
@@ -1005,6 +1038,9 @@ async function persistInboxNow() {
         title: item.title, note: item.note || null,
         status: item.completed ? 'done' : 'inbox',
         priority: ['high', 'mid', 'low'].includes(item.priority) ? item.priority : 'mid',
+        estimated_minutes: item.estimatedMinutes || null,
+        deadline: item.deadline ? item.deadline + 'T23:59:59+09:00' : null,
+        energy: ['focus','normal','light'].includes(item.energy) ? item.energy : null,
         completed_at: item.completed ? new Date().toISOString() : null,
       };
     });
@@ -1090,7 +1126,7 @@ async function loadCloudState() {
   if (!_sbUrl || !_sbKey || !currentUserId()) return;
   const [spaceRows, taskRows, noteRows, metaRows] = await Promise.all([
     sbRest('spaces?select=id,legacy_id,name,color,sort_order&order=sort_order.asc,created_at.asc'),
-    sbRest('tasks?select=id,legacy_id,space_id,title,note,status,priority,created_at&legacy_id=not.is.null&status=in.(inbox,done)&order=created_at.desc'),
+    sbRest('tasks?select=id,legacy_id,space_id,title,note,status,priority,estimated_minutes,deadline,energy,created_at&legacy_id=not.is.null&status=in.(inbox,done)&order=created_at.desc'),
     sbRest('notes?select=id,legacy_id,space_id,title,body,created_at&legacy_id=not.is.null&order=created_at.desc'),
     sbRest('app_events?select=legacy_id,space_id,completed&source=neq.local&legacy_id=not.is.null'),
   ]);
@@ -1101,7 +1137,10 @@ async function loadCloudState() {
   inbox = (taskRows || []).map(r => ({
     id: r.id, legacyId: r.legacy_id, title: r.title, note: r.note,
     spaceId: r.space_id, completed: r.status === 'done',
-    priority: r.priority, createdAt: Date.parse(r.created_at) || Date.now(),
+    priority: r.priority, estimatedMinutes: r.estimated_minutes || null,
+    deadline: r.deadline ? new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Seoul',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date(r.deadline)) : null,
+    energy: r.energy || null,
+    createdAt: Date.parse(r.created_at) || Date.now(),
   }));
   notes = (noteRows || []).map(r => ({
     id: r.id, legacyId: r.legacy_id, title: r.title, body: r.body || '',
@@ -1741,6 +1780,268 @@ async function apiDelete(id) {
   } catch(e) { setSaveStatus('error', '삭제 실패'); throw e; }
 }
 
+
+// ─── 자동 시간 배치 엔진 (순수 로직, tests/scheduler.test.js가 검증) ─────
+// planDay({date, tasks, fixedEvents, rules, now})
+// tasks: {id, estimatedMinutes, deadline('YYYY-MM-DD'|ISO), priority, energy, spaceId, spaceName}
+// fixedEvents: {date, endDate, time, endTime, allDay}
+// rules: {bufferMinutes, maxFillRatio, defaultMinutes, dayWindow:{start,end},
+//         spaceWindows:{키(spaceId 또는 스페이스 이름):{start,end,days}}, defaultWindow}
+function schedToMin(t) {
+  if (typeof t === 'number') return t;
+  const m = /^(\d{1,2}):(\d{2})/.exec(String(t || ''));
+  return m ? Number(m[1]) * 60 + Number(m[2]) : null;
+}
+function schedToTime(min) {
+  return String(Math.floor(min / 60)).padStart(2, '0') + ':' + String(min % 60).padStart(2, '0');
+}
+function planDay(input) {
+  const date = input.date;
+  const rules = input.rules || {};
+  const buffer = rules.bufferMinutes ?? 10;
+  const maxFill = rules.maxFillRatio ?? 0.7;
+  const defaultMinutes = rules.defaultMinutes ?? 30;
+  const dayWindow = rules.dayWindow || { start: '09:00', end: '22:00' };
+  const weekday = new Date(date + 'T00:00:00Z').getUTCDay();
+
+  // 현재 시각 이후만 배치 (오늘이면)
+  let earliest = 0;
+  if (input.now != null) {
+    let nowDate = null, nowMin = null;
+    if (input.now instanceof Date) {
+      nowDate = input.now.getFullYear() + '-' + String(input.now.getMonth() + 1).padStart(2, '0') + '-' + String(input.now.getDate()).padStart(2, '0');
+      nowMin = input.now.getHours() * 60 + input.now.getMinutes();
+    } else if (/^\d{1,2}:\d{2}/.test(String(input.now))) {
+      nowDate = date; nowMin = schedToMin(input.now);
+    } else {
+      const d = new Date(input.now);
+      if (!isNaN(d)) { nowDate = d.toISOString().slice(0, 10); nowMin = d.getUTCHours() * 60 + d.getUTCMinutes(); }
+    }
+    if (nowDate === date && nowMin != null) earliest = Math.ceil(nowMin / 5) * 5;
+    else if (nowDate && nowDate > date) earliest = 24 * 60;
+  }
+
+  // 고정 일정 → 버퍼 포함 busy 구간
+  const busy = [];
+  (input.fixedEvents || []).forEach(e => {
+    if (e.allDay || !e.time) return;
+    const endDate = e.endDate && e.endDate > e.date ? e.endDate : e.date;
+    if (date < e.date || date > endDate) return;
+    let start = date === e.date ? schedToMin(e.time) : 0;
+    let end = date === endDate ? schedToMin(e.endTime) : 24 * 60;
+    if (end == null || end <= start) end = start + 60;
+    busy.push([Math.max(0, start - buffer), Math.min(24 * 60, end + buffer)]);
+  });
+  busy.sort((a, b) => a[0] - b[0]);
+  const mergedBusy = [];
+  busy.forEach(([a, b]) => {
+    const last = mergedBusy[mergedBusy.length - 1];
+    if (last && a <= last[1]) last[1] = Math.max(last[1], b);
+    else mergedBusy.push([a, b]);
+  });
+  function freeSlots(winStart, winEnd) {
+    const slots = [];
+    let cur = Math.max(winStart, earliest);
+    mergedBusy.forEach(([a, b]) => {
+      if (b <= cur || a >= winEnd) return;
+      if (a > cur) slots.push([cur, Math.min(a, winEnd)]);
+      cur = Math.max(cur, b);
+    });
+    if (cur < winEnd) slots.push([cur, winEnd]);
+    return slots.filter(([a, b]) => b > a);
+  }
+
+  // 여백 보호 상한: 하루 창 안 빈 시간의 maxFill까지만 배치
+  const dayFree = freeSlots(schedToMin(dayWindow.start), schedToMin(dayWindow.end))
+    .reduce((sum, [a, b]) => sum + (b - a), 0);
+  let capacity = Math.floor(dayFree * maxFill);
+
+  const prioRank = { high: 0, mid: 1, low: 2 };
+  const tasks = [...(input.tasks || [])].sort((a, b) => {
+    const da = a.deadline ? String(a.deadline).slice(0, 10) : '9999-12-31';
+    const db = b.deadline ? String(b.deadline).slice(0, 10) : '9999-12-31';
+    if (da !== db) return da < db ? -1 : 1;
+    const pa = prioRank[a.priority] ?? 1, pb = prioRank[b.priority] ?? 1;
+    if (pa !== pb) return pa - pb;
+    return (a.estimatedMinutes || defaultMinutes) - (b.estimatedMinutes || defaultMinutes);
+  });
+
+  const placements = [], unplaced = [];
+  tasks.forEach(task => {
+    const minutes = Math.max(5, Math.floor(task.estimatedMinutes) || defaultMinutes);
+    const deadlineDate = task.deadline ? String(task.deadline).slice(0, 10) : null;
+    if (deadlineDate && deadlineDate < date) {
+      unplaced.push({ taskId: task.id, reason: '마감이 지났습니다' }); return;
+    }
+    const win = (rules.spaceWindows && (rules.spaceWindows[task.spaceId] || rules.spaceWindows[task.spaceName]))
+      || rules.defaultWindow || dayWindow;
+    if (win.days && !win.days.includes(weekday)) {
+      unplaced.push({ taskId: task.id, reason: '오늘은 이 스페이스 배치 요일이 아닙니다' }); return;
+    }
+    if (minutes > capacity) {
+      unplaced.push({ taskId: task.id, reason: '여백 보호 상한(' + Math.round(maxFill * 100) + '%)을 넘습니다' }); return;
+    }
+    let winEnd = schedToMin(win.end);
+    // 마감 당일이면 마감 시각(있으면) 전에 끝나야 한다
+    if (deadlineDate === date && /T\d{2}:\d{2}/.test(String(task.deadline))) {
+      const dl = schedToMin(String(task.deadline).slice(11, 16));
+      if (dl != null) winEnd = Math.min(winEnd, dl);
+    }
+    const slots = freeSlots(schedToMin(win.start), winEnd)
+      .filter(([a, b]) => b - a >= minutes);
+    if (!slots.length) {
+      unplaced.push({ taskId: task.id, reason: '스페이스 시간대에 빈 시간이 없습니다' }); return;
+    }
+    // 에너지 가중치: focus는 오전, light는 오후·저녁 슬롯을 선호 (강제 아님)
+    const candidates = [];
+    slots.forEach(([a, b]) => {
+      candidates.push(a);
+      // 에너지 선호 시간대가 슬롯 안에 있으면 그 시각도 후보로 둔다
+      [12 * 60, 13 * 60, 18 * 60].forEach(t => {
+        if (t > a && t + minutes <= b) candidates.push(t);
+      });
+    });
+    const scored = candidates.map(a => {
+      let score = a;
+      if (task.energy === 'focus') score = a < 12 * 60 ? a : a + 12 * 60;
+      else if (task.energy === 'light') score = a >= 13 * 60 ? a - 13 * 60 : a + 12 * 60;
+      return { a, score };
+    }).sort((x, y) => x.score - y.score);
+    const start = Math.ceil(scored[0].a / 5) * 5;
+    const end = start + minutes;
+    placements.push({ taskId: task.id, start: schedToTime(start), end: schedToTime(end) });
+    capacity -= minutes;
+    // 배치 구간+버퍼를 busy에 반영
+    mergedBusy.push([Math.max(0, start - buffer), Math.min(24 * 60, end + buffer)]);
+    mergedBusy.sort((a, b) => a[0] - b[0]);
+    for (let i = mergedBusy.length - 1; i > 0; i--) {
+      if (mergedBusy[i][0] <= mergedBusy[i - 1][1]) {
+        mergedBusy[i - 1][1] = Math.max(mergedBusy[i - 1][1], mergedBusy[i][1]);
+        mergedBusy.splice(i, 1);
+      }
+    }
+  });
+  placements.sort((a, b) => a.start.localeCompare(b.start));
+  return { placements, unplaced };
+}
+// ─── 자동 배치 UI ─────────────────────────────────────────────────────────
+function loadSchedRules() {
+  try { return JSON.parse(localStorage.getItem('schedRulesV1') || '{}'); } catch { return {}; }
+}
+function saveSchedRules() {
+  const rules = {
+    workStart: document.getElementById('schedWorkStart').value || '09:00',
+    workEnd: document.getElementById('schedWorkEnd').value || '18:00',
+    personalStart: document.getElementById('schedPersonalStart').value || '18:00',
+    personalEnd: document.getElementById('schedPersonalEnd').value || '22:00',
+    buffer: Math.max(0, Number(document.getElementById('schedBuffer').value) || 0),
+    fill: Math.min(100, Math.max(10, Number(document.getElementById('schedFill').value) || 70)),
+  };
+  localStorage.setItem('schedRulesV1', JSON.stringify(rules));
+  showToast('배치 규칙을 저장했습니다');
+}
+function fillSchedRulesForm() {
+  const r = loadSchedRules();
+  const set = (id, v) => { const el = document.getElementById(id); if (el && v != null) el.value = v; };
+  set('schedWorkStart', r.workStart); set('schedWorkEnd', r.workEnd);
+  set('schedPersonalStart', r.personalStart); set('schedPersonalEnd', r.personalEnd);
+  set('schedBuffer', r.buffer); set('schedFill', r.fill);
+}
+let currentPlan = null;
+function openPlanPreview() {
+  const ds = today();
+  const r = loadSchedRules();
+  const work = { start: r.workStart || '09:00', end: r.workEnd || '18:00', days: [1, 2, 3, 4, 5] };
+  const personal = { start: r.personalStart || '18:00', end: r.personalEnd || '22:00' };
+  const spaceWindows = { '업무': work, '개인': personal };
+  spaces.forEach(sp => {
+    if (/업무|work/i.test(sp.name)) spaceWindows[sp.id] = work;
+    else if (/개인|personal/i.test(sp.name)) spaceWindows[sp.id] = personal;
+  });
+  const tasks = inbox.filter(i => !i.completed).map(i => ({
+    id: i.id, title: i.title, estimatedMinutes: i.estimatedMinutes,
+    deadline: i.deadline, priority: i.priority || 'mid', energy: i.energy,
+    spaceId: i.spaceId, spaceName: spaceOf(i.spaceId).name,
+  }));
+  const fixedEvents = allEvents().filter(e => !isCompleted(e)
+    && e.date <= ds && (normalizedEndDate(e) || e.date) >= ds);
+  currentPlan = planDay({
+    date: ds, tasks, fixedEvents, now: new Date(),
+    rules: {
+      bufferMinutes: r.buffer ?? 10,
+      maxFillRatio: (r.fill ?? 70) / 100,
+      defaultMinutes: 30,
+      dayWindow: { start: work.start, end: personal.end },
+      spaceWindows,
+      defaultWindow: { start: '09:00', end: '22:00' },
+    },
+  });
+  const byId = Object.fromEntries(tasks.map(t => [t.id, t]));
+  const body = document.getElementById('planBody');
+  if (!tasks.length) {
+    body.innerHTML = '<div class="empty">Inbox에 배치할 할 일이 없습니다.</div>';
+  } else {
+    body.innerHTML =
+      (currentPlan.placements.length
+        ? currentPlan.placements.map(p => {
+            const t = byId[p.taskId];
+            return `<label class="plan-row"><input type="checkbox" class="plan-check" value="${escapeHtml(p.taskId)}" checked>
+              <div><div class="plan-time">${p.start}–${p.end}</div>
+              <div>${escapeHtml(t.title)}</div>
+              <div class="muted">${escapeHtml(t.spaceName)} · ${t.estimatedMinutes || 30}분${t.deadline ? ' · 마감 ' + escapeHtml(t.deadline.slice(5)) : ''}</div></div></label>`;
+          }).join('')
+        : '<div class="empty">오늘 배치할 수 있는 항목이 없습니다.</div>')
+      + (currentPlan.unplaced.length
+        ? `<div class="muted" style="margin-top:4px">배치 못 한 항목</div>` + currentPlan.unplaced.map(u =>
+            `<div class="plan-row" style="opacity:.65"><div><div>${escapeHtml(byId[u.taskId]?.title || '')}</div><div class="muted">${escapeHtml(u.reason)}</div></div></div>`).join('')
+        : '');
+  }
+  document.getElementById('planApproveBtn').disabled = !currentPlan.placements.length;
+  document.getElementById('planModal').style.display = 'flex';
+}
+async function approvePlan() {
+  if (!currentPlan) return;
+  const checked = new Set([...document.querySelectorAll('.plan-check:checked')].map(el => el.value));
+  const chosen = currentPlan.placements.filter(p => checked.has(p.taskId));
+  if (!chosen.length) { showToast('배치할 항목을 선택하세요'); return; }
+  const btn = document.getElementById('planApproveBtn');
+  btn.disabled = true; btn.textContent = '배치 중…';
+  const created = [], removedItems = [];
+  try {
+    for (const p of chosen) {
+      const idx = inbox.findIndex(i => i.id === p.taskId);
+      if (idx < 0) continue;
+      const item = inbox[idx];
+      const saved = await apiCreate({
+        id: uid(), title: item.title, date: today(), endDate: null,
+        time: p.start, endTime: p.end, location: null, note: item.note || null,
+        priority: item.priority || 'mid', spaceId: item.spaceId, completed: false,
+        reminderMinutes: [0, 10],
+      });
+      created.push(saved);
+      removedItems.push({ index: idx, item });
+    }
+    const removedIds = new Set(removedItems.map(r => r.item.id));
+    inbox = inbox.filter(i => !removedIds.has(i.id));
+    await persistInboxNow();
+    closeModal('planModal');
+    renderAll();
+    showUndoToast(created.length + '개를 오늘 일정에 배치했습니다', async () => {
+      for (const ev of created) await apiDelete(ev.id);
+      removedItems.sort((a, b) => a.index - b.index)
+        .forEach(r => inbox.splice(Math.min(r.index, inbox.length), 0, r.item));
+      await persistInboxNow();
+      renderAll();
+      showToast('배치를 취소했습니다');
+    }, 10000);
+  } catch (e) {
+    showToast('배치 실패: ' + e.message, 8000);
+  } finally {
+    btn.disabled = false; btn.textContent = '선택한 항목 배치';
+    currentPlan = null;
+  }
+}
+
 function classifyPriority(title, note='') {
   const text = (title+' '+note).toLowerCase();
   if (['긴급','urgent','중요','마감','deadline','발표','asap'].some(k=>text.includes(k))) return 'high';
@@ -1913,6 +2214,8 @@ async function saveQuickBlock(parsed) {
 }
 
 function renderPanel() {
+  const planWrap = document.getElementById('planBtnWrap');
+  if (planWrap) planWrap.style.display = panelMode === 'notes' ? 'none' : '';
   const list = document.getElementById('itemList');
   const zero = document.getElementById('todayZero');
   if (panelMode === 'today') {
@@ -1940,11 +2243,30 @@ function renderPanel() {
 }
 function inboxHtml(i) {
   const s = spaceOf(i.spaceId);
+  const est = i.estimatedMinutes || '';
+  const opts = [['','소요 미정(30분)'],[15,'15분'],[30,'30분'],[60,'1시간'],[120,'2시간']]
+    .map(([v,l]) => `<option value="${v}" ${String(est)===String(v)?'selected':''}>${l}</option>`).join('');
   return `<div class="task ${i.completed?'completed':''}" draggable="true" ondragstart="onInboxDrag(event,'${escapeInlineJs(i.id)}')">
     <input class="task-check" type="checkbox" ${i.completed?'checked':''} onclick="event.stopPropagation()" onchange="toggleInbox('${escapeInlineJs(i.id)}', this.checked)">
-    <div class="task-body"><div class="task-title">${escapeHtml(i.title)}</div><div class="task-meta"><span class="chip" style="--c:${s.color}"></span>${escapeHtml(s.name)} · 드래그해서 시간 붙이기</div></div>
+    <div class="task-body"><div class="task-title">${escapeHtml(i.title)}</div>
+      <div class="task-meta"><span class="chip" style="--c:${s.color}"></span>${escapeHtml(s.name)}${i.deadline ? ' · 마감 ' + escapeHtml(i.deadline.slice(5)) : ''}</div>
+      ${i.completed ? '' : `<div class="inbox-opts" onclick="event.stopPropagation()" onmousedown="event.stopPropagation()">
+        <select onchange="setInboxEstimate('${escapeInlineJs(i.id)}', this.value)" title="예상 소요 시간">${opts}</select>
+        <input type="date" value="${i.deadline || ''}" onchange="setInboxDeadline('${escapeInlineJs(i.id)}', this.value)" title="마감 날짜">
+      </div>`}
+    </div>
     <button class="task-del" onclick="removeInboxItem('${escapeInlineJs(i.id)}')">✕</button>
   </div>`;
+}
+function setInboxEstimate(id, value) {
+  const item = inbox.find(i => i.id === id); if (!item) return;
+  item.estimatedMinutes = value ? Number(value) : null;
+  persistInboxNow(); renderPanel();
+}
+function setInboxDeadline(id, value) {
+  const item = inbox.find(i => i.id === id); if (!item) return;
+  item.deadline = value || null;
+  persistInboxNow(); renderPanel();
 }
 function taskHtml(e) {
   const s = itemSpace(e);
@@ -2290,6 +2612,7 @@ function openSettings(){
   if (saved) saved.textContent = icloudToken() ? '연동 토큰이 이 브라우저에 저장되어 있습니다.' : '';
   loadGoogleOAuthForm();
   loadApiTokens();
+  fillSchedRulesForm();
   document.getElementById('settingsModal').style.display='flex';
 }
 // ─── AI 연동 토큰 ───────────────────────────────────────────────────────────
