@@ -1,6 +1,8 @@
 [build]
   publish = "static"
   functions = "netlify/functions"
+  # 프로덕션 배포는 커밋 메시지에 [deploy]가 있을 때만 (scripts/netlify-ignore.sh)
+  ignore = "bash scripts/netlify-ignore.sh"
 
 [functions]
   node_bundler = "esbuild"

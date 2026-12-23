@@ -13,7 +13,7 @@ Phase 1 구조 통일부터 배포 경로는 **Netlify 하나**로 통일됐다.
 [Supabase PostgreSQL DB]
 ```
 
-- GitHub `main`에 푸시하면 Netlify가 자동으로 재배포한다.
+- GitHub `main`에 푸시하고 커밋 메시지에 `[deploy]`가 있으면 Netlify가 재배포한다.
 - 서버가 재시작되어도 일정 데이터는 Supabase DB에 보관된다.
 
 ### 레거시 경로 (유지보수 중단)
@@ -126,7 +126,12 @@ iCloud 연동은 [ICLOUD_SETUP.md](ICLOUD_SETUP.md) 참고.
 
 ## 3단계 — 배포
 
-1. GitHub `main` 브랜치에 푸시한다.
+1. GitHub `main` 브랜치에 푸시한다. **마지막 커밋 메시지에 `[deploy]`가 있을 때만**
+   프로덕션 빌드가 돈다. 없으면 Netlify가 빌드를 건너뛴다
+   (`scripts/netlify-ignore.sh`, 무료 플랜 크레딧 절약용).
+   - 작업 중 커밋은 그냥 푸시하고, 모아서 배포할 때 `[deploy]`를 붙인 커밋을 올린다.
+   - PR의 Deploy Preview는 크레딧이 들지 않으므로 항상 빌드된다. 미리보기로 먼저 확인한다.
+   - Netlify Build hook으로 실행한 빌드는 이 규칙과 상관없이 돈다.
 2. Netlify가 `static/`을 publish하고 `netlify/functions/`의 JS 함수를 배포한다.
 3. 배포 후 확인:
    - 사이트 접속, 일정 추가 후 새로고침해도 유지되는지
